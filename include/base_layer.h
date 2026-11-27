@@ -67,6 +67,11 @@ class BaseLayer {
     std::vector<float> delta_var_b;
     std::unique_ptr<BaseBackwardStates> bwd_states;
 
+    std::vector<float> cf_mu_w, cf_var_w, cf_floor_w;
+    std::vector<float> cf_mu_b, cf_var_b, cf_floor_b;
+    BaseHiddenStates *cf_nu_in = nullptr;
+    BaseHiddenStates *cf_nu_out = nullptr;
+
     unsigned int num_threads = 4;
     bool training = true;
     std::string device = "cpu";
@@ -138,6 +143,23 @@ class BaseLayer {
     // TF32 tensor cores for the cuBLAS GEMMs of CUDA linear projections;
     // layers without one ignore it.
     virtual void set_tf32(bool on);
+    virtual void set_lowrank_norm(bool on);
+
+    virtual void forward_movable_var(BaseHiddenStates &input_states,
+                                     BaseHiddenStates &output_states,
+                                     BaseTempStates &temp_states,
+                                     BaseHiddenStates &nu_in,
+                                     BaseHiddenStates &nu_out);
+    virtual bool capfree_fused_supported() const;
+    virtual void capfree_begin_fused();
+    virtual void capfree_hold_fused();
+    virtual void capfree_hold_deltas();
+    virtual void capfree_store_floor();
+    virtual float capfree_energy();
+    virtual void capfree_collect_leaves(std::vector<BaseLayer *> &out);
+    virtual void capfree_energy_into(double *d_slot);
+    virtual void capfree_apply(float alpha, float var_scale = 1.0f);
+    virtual void capfree_norm_project(int mode, std::vector<float> &norms);
 
     virtual void compute_input_output_size(const InitArgs &args);
 

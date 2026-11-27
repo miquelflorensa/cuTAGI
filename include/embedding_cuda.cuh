@@ -65,6 +65,13 @@ class EmbeddingCuda : public BaseLayerCuda {
                   BaseTempStates &temp_states, bool state_udapte) override;
 
     // Touched rows only; delta_mu_w / delta_var_w hold stale values elsewhere.
+    void forward_movable_var(BaseHiddenStates &input_states,
+                             BaseHiddenStates &output_states,
+                             BaseTempStates &temp_states,
+                             BaseHiddenStates &nu_in,
+                             BaseHiddenStates &nu_out) override;
+    void capfree_hold_deltas() override;
+    void capfree_store_floor() override;
     void update_weights() override;
 
     std::unique_ptr<BaseLayer> to_host() override;

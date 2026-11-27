@@ -1,4 +1,6 @@
 #include "../include/base_layer.h"
+#include "../include/capfree.h"
+#include <cmath>
 
 #include <cmath>
 
@@ -60,6 +62,7 @@ void BaseLayer::set_output_indices(const std::vector<int> &unit_idx,
 }
 
 void BaseLayer::set_tf32(bool on) {}
+void BaseLayer::set_lowrank_norm(bool on) {}
 
 void BaseLayer::allocate_param_delta()
 /*
@@ -420,3 +423,98 @@ void BaseLayer::preinit_layer()
 }
 
 int BaseLayer::get_neg_var_w_counter() { return this->neg_var_w_counter; }
+
+////////////////////////////////////////////////////////////////////////////////
+// Cap-free batch update (CPU defaults)
+////////////////////////////////////////////////////////////////////////////////
+void BaseLayer::forward_movable_var(BaseHiddenStates &input_states,
+                                    BaseHiddenStates &output_states,
+                                    BaseTempStates &temp_states,
+                                    BaseHiddenStates &nu_in,
+                                    BaseHiddenStates &nu_out) {
+    if (capfree_is_pointwise_activation(*this)) {
+        size_t n = static_cast<size_t>(output_states.actual_size) *
+                   output_states.block_size * output_states.seq_len;
+        for (size_t i = 0; i < n; i++) {
+            float j = output_states.jcb[i];
+            nu_out.var_a[i] = j * j * nu_in.var_a[i];
+        }
+        return;
+    }
+    LOG(LogLevel::ERROR,
+        "Cap-free movable variance not implemented for " +
+            this->get_layer_name());
+}
+
+bool BaseLayer::capfree_fused_supported() const {
+    return capfree_is_pointwise_activation(*this);
+}
+
+void BaseLayer::capfree_begin_fused() {}
+void BaseLayer::capfree_hold_fused() { this->capfree_hold_deltas(); }
+
+void BaseLayer::capfree_hold_deltas() {
+    this->cf_mu_w = this->delta_mu_w;
+    this->cf_var_w = this->delta_var_w;
+    if (this->bias) {
+        this->cf_mu_b = this->delta_mu_b;
+        this->cf_var_b = this->delta_var_b;
+    }
+}
+
+void BaseLayer::capfree_store_floor() {
+    this->cf_floor_w = this->delta_var_w;
+    if (this->bias) this->cf_floor_b = this->delta_var_b;
+}
+
+float BaseLayer::capfree_energy() {
+    double q = 0.0;
+    for (size_t i = 0; i < this->num_weights; i++) {
+        double d = this->cf_mu_w[i];
+        q += d * d / this->var_w[i];
+    }
+    if (this->bias) {
+        for (size_t i = 0; i < this->num_biases; i++) {
+            double d = this->cf_mu_b[i];
+            q += d * d / this->var_b[i];
+        }
+    }
+    return static_cast<float>(q);
+}
+
+void BaseLayer::capfree_collect_leaves(std::vector<BaseLayer *> &out) {
+    if (this->num_weights > 0 || (this->bias && this->num_biases > 0)) {
+        out.push_back(this);
+    }
+}
+
+void BaseLayer::capfree_energy_into(double * /*d_slot*/) {}
+
+void BaseLayer::capfree_apply(float alpha, float var_scale) {
+    auto apply_vec = [&](std::vector<float> &mu, std::vector<float> &var,
+                         const std::vector<float> &dm,
+                         const std::vector<float> &dv,
+                         const std::vector<float> &df) {
+        for (size_t i = 0; i < mu.size(); i++) {
+            float vp = var[i];
+            float fl = vp * vp / (vp - df[i]);
+            if (!std::isfinite(fl)) fl = 0.0f;
+            float vn = std::max(vp + var_scale * dv[i], fl);
+            float step = alpha * dm[i];
+            if (std::isfinite(step)) mu[i] += step;
+            if (vn > 0.0f && std::isfinite(vn)) {
+                var[i] = vn;
+            } else {
+                this->neg_var_w_counter++;
+            }
+        }
+    };
+    apply_vec(this->mu_w, this->var_w, this->cf_mu_w, this->cf_var_w,
+              this->cf_floor_w);
+    if (this->bias && this->num_biases > 0) {
+        apply_vec(this->mu_b, this->var_b, this->cf_mu_b, this->cf_var_b,
+                  this->cf_floor_b);
+    }
+}
+
+void BaseLayer::capfree_norm_project(int /*mode*/, std::vector<float> & /*norms*/) {}

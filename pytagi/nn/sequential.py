@@ -196,14 +196,16 @@ class Sequential:
         self._cpp_backend.set_cap_factor(cap_factor)
 
     def set_tf32(self, on: bool):
-        """Runs the cuBLAS GEMMs of every CUDA linear projection on TF32
-        tensor cores. Changes the results at the 1e-3 level. Call it after
-        to_device; CPU layers ignore it.
-
-        :param on: Enable TF32.
-        :type on: bool
+        """Runs the cuBLAS GEMMs of every CUDA Conv2d and Linear layer on TF32
+        tensor cores. Call after to_device; CPU layers ignore it.
         """
         self._cpp_backend.set_tf32(on)
+
+    def set_lowrank_norm(self, on: bool):
+        """Enable or disable exact low-rank normalization Jacobians (Rank-2
+        BN/LN, Rank-1 RMSNorm/Attention Softmax) on all leaf layers.
+        """
+        self._cpp_backend.set_lowrank_norm(on)
 
     def set_var_decay(self, tau: float, min_gain: float = 0.0):
         """Decays the weight variance of every layer except the last one as
@@ -235,19 +237,32 @@ class Sequential:
         self._cpp_backend.eval()
 
     def forward(
-        self, mu_x: np.ndarray, var_x: np.ndarray = None
+        self,
+        mu_x: np.ndarray,
+        var_x: np.ndarray = None,
+        propagate_movable_variance: bool = True,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Performs a forward pass through the network.
-
-        :param mu_x: The mean of the input data.
-        :type mu_x: np.ndarray
-        :param var_x: The variance of the input data. Defaults to None.
-        :type var_x: np.ndarray, optional
-        :return: A tuple containing the mean and variance of the output.
-        :rtype: Tuple[np.ndarray, np.ndarray]
-        """
-        self._cpp_backend.forward(mu_x, var_x)
+        """Performs a forward pass through the network."""
+        self._cpp_backend.forward(mu_x, var_x, propagate_movable_variance)
         return self.get_outputs()
+
+    def forward_only(
+        self,
+        mu_x: np.ndarray,
+        var_x: np.ndarray = None,
+        propagate_movable_variance: bool = True,
+    ) -> None:
+        """Runs forward pass without copying outputs back to host."""
+        self._cpp_backend.forward(mu_x, var_x, propagate_movable_variance)
+
+    def forward_recalibrate_bn(
+        self, mu_x: np.ndarray, var_x: np.ndarray = None
+    ) -> None:
+        """Fast BN recalibration forward (skips bwd state copies & nu)."""
+        if var_x is None:
+            self._cpp_backend.forward_recalibrate_bn(mu_x)
+        else:
+            self._cpp_backend.forward_recalibrate_bn(mu_x, var_x)
 
     def backward(self):
         """Performs a backward pass to update the network parameters."""
@@ -285,6 +300,138 @@ class Sequential:
         :type n_obs: int
         """
         self._cpp_backend.set_output_indices(unit_idx, n_obs)
+
+    @property
+    def batch_update(self) -> str:
+        return self._cpp_backend.batch_update
+
+    @batch_update.setter
+    def batch_update(self, value: str):
+        self._cpp_backend.batch_update = value
+
+    @property
+    def capfree_obs_mode(self) -> str:
+        return self._cpp_backend.capfree_obs_mode
+
+    @capfree_obs_mode.setter
+    def capfree_obs_mode(self, value: str):
+        self._cpp_backend.capfree_obs_mode = value
+
+    @property
+    def capfree_stats(self) -> dict:
+        return self._cpp_backend.capfree_stats
+
+    @property
+    def capfree_step_scale(self) -> float:
+        return self._cpp_backend.capfree_step_scale
+
+    @capfree_step_scale.setter
+    def capfree_step_scale(self, value: float):
+        self._cpp_backend.capfree_step_scale = value
+
+    @property
+    def capfree_wd(self) -> float:
+        return self._cpp_backend.capfree_wd
+
+    @capfree_wd.setter
+    def capfree_wd(self, value: float):
+        self._cpp_backend.capfree_wd = value
+
+    @property
+    def capfree_wd_bn(self) -> float:
+        return self._cpp_backend.capfree_wd_bn
+
+    @capfree_wd_bn.setter
+    def capfree_wd_bn(self, value: float):
+        self._cpp_backend.capfree_wd_bn = value
+
+    @property
+    def capfree_bn_mult(self) -> float:
+        return self._cpp_backend.capfree_bn_mult
+
+    @capfree_bn_mult.setter
+    def capfree_bn_mult(self, value: float):
+        self._cpp_backend.capfree_bn_mult = value
+
+    @property
+    def capfree_prec_forget(self) -> float:
+        return self._cpp_backend.capfree_prec_forget
+
+    @capfree_prec_forget.setter
+    def capfree_prec_forget(self, value: float):
+        self._cpp_backend.capfree_prec_forget = value
+
+    @property
+    def capfree_prec_temp(self) -> float:
+        return self._cpp_backend.capfree_prec_temp
+
+    @capfree_prec_temp.setter
+    def capfree_prec_temp(self, value: float):
+        self._cpp_backend.capfree_prec_temp = value
+
+    @property
+    def capfree_prec_forget_head(self) -> float:
+        return self._cpp_backend.capfree_prec_forget_head
+
+    @capfree_prec_forget_head.setter
+    def capfree_prec_forget_head(self, value: float):
+        self._cpp_backend.capfree_prec_forget_head = value
+
+    @property
+    def capfree_prec_temp_head(self) -> float:
+        return self._cpp_backend.capfree_prec_temp_head
+
+    @capfree_prec_temp_head.setter
+    def capfree_prec_temp_head(self, value: float):
+        self._cpp_backend.capfree_prec_temp_head = value
+
+    @property
+    def capfree_layer_alpha_mode(self) -> int:
+        return self._cpp_backend.capfree_layer_alpha_mode
+
+    @capfree_layer_alpha_mode.setter
+    def capfree_layer_alpha_mode(self, value: int):
+        self._cpp_backend.capfree_layer_alpha_mode = value
+
+    @property
+    def capfree_layer_alpha_p(self) -> float:
+        return self._cpp_backend.capfree_layer_alpha_p
+
+    @capfree_layer_alpha_p.setter
+    def capfree_layer_alpha_p(self, value: float):
+        self._cpp_backend.capfree_layer_alpha_p = value
+
+    @property
+    def capfree_layer_alpha_clip(self) -> float:
+        return self._cpp_backend.capfree_layer_alpha_clip
+
+    @capfree_layer_alpha_clip.setter
+    def capfree_layer_alpha_clip(self, value: float):
+        self._cpp_backend.capfree_layer_alpha_clip = value
+
+    def capfree_update(
+        self,
+        mu_obs: np.ndarray,
+        var_obs: np.ndarray = None,
+        selected_idx: np.ndarray = None,
+    ) -> None:
+        """Cap-free mini-batch update (gaussian, rank1, or categorical)."""
+        self._cpp_backend.capfree_update(mu_obs, var_obs, selected_idx)
+
+    def capfree_update_categorical(
+        self, labels: np.ndarray, tau: float = 1.0
+    ) -> None:
+        """GPU-native Exact Categorical Laplace-EP update from class labels."""
+        self._cpp_backend.capfree_update_categorical(labels, float(tau))
+
+    def categorical_metrics(
+        self, labels: np.ndarray
+    ) -> Tuple[float, float, float]:
+        """Full-batch (ce_loss, err_rate, prob_sum) computed on GPU."""
+        return self._cpp_backend.categorical_metrics(labels)
+
+    def capfree_norm_project(self, mode: int = 0) -> List[float]:
+        return self._cpp_backend.capfree_norm_project(mode)
 
     def reset_lstm_states(self):
         """Resets the hidden and cell states of all LSTM layers in the model."""
@@ -393,13 +540,16 @@ class Sequential:
         self._cpp_backend.load_state_dict(state_dict)
 
     def state_dict(self) -> dict:
-        """Gets the model's parameters as a state dictionary.
-
-        :return: A dictionary where each key is the layer name and the value is a
-                 tuple of parameters: (mu_w, var_w, mu_b, var_b).
-        :rtype: dict
-        """
+        """Gets the model's parameters as a state dictionary."""
         return self._cpp_backend.state_dict()
+
+    def state_dict_arrays(self) -> dict:
+        """Fast numpy-array state_dict (avoids Python list conversion)."""
+        return self._cpp_backend.state_dict_arrays()
+
+    def load_state_dict_arrays(self, state_dict: dict) -> None:
+        """Fast numpy-array load_state_dict."""
+        self._cpp_backend.load_state_dict_arrays(state_dict)
 
     def params_from(self, other: "Sequential"):
         """Copies parameters from another Sequential model.

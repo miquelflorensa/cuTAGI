@@ -164,114 +164,196 @@ void AvgPool2dCuda::compute_input_output_size(const InitArgs &args)
     this->output_size = this->out_width * this->out_height * this->out_channels;
 }
 
+
+namespace {
+constexpr unsigned int POOL_THREADS = 256;
+
+__global__ void avgpool2d_fwd_direct_cuda(
+    const float *__restrict__ mu_a, const float *__restrict__ var_a,
+    const float *__restrict__ nu_a, int fi, int wi, int hi, int wo, int ho,
+    int ki, int stride, int pad_tl, float *__restrict__ mu_z,
+    float *__restrict__ var_z, float *__restrict__ nu_z) {
+    // 2D grid: blockIdx.x = b * fi + c, blockIdx.y covers wo * ho
+    int row = blockIdx.x;
+    int woho = wo * ho;
+    int pos = static_cast<int>(blockIdx.y) * blockDim.x + threadIdx.x;
+    if (pos >= woho) return;
+
+    int oh = pos / wo;
+    int ow = pos - oh * wo;
+    int h0 = oh * stride - pad_tl;
+    int w0 = ow * stride - pad_tl;
+    int h_start = max(h0, 0);
+    int h_end = min(h0 + ki, hi);
+    int w_start = max(w0, 0);
+    int w_end = min(w0 + ki, wi);
+
+    size_t in_base = static_cast<size_t>(row) * wi * hi;
+    float s_mu = 0.0f, s_var = 0.0f, s_nu = 0.0f;
+    bool do_nu = (nu_a != nullptr && nu_z != nullptr);
+    for (int ih = h_start; ih < h_end; ih++) {
+        size_t r_off = in_base + static_cast<size_t>(ih) * wi;
+        for (int iw = w_start; iw < w_end; iw++) {
+            s_mu += mu_a[r_off + iw];
+            s_var += var_a[r_off + iw];
+            if (do_nu) s_nu += nu_a[r_off + iw];
+        }
+    }
+    float inv_k2 = 1.0f / static_cast<float>(ki * ki);
+    float inv_k4 = inv_k2 * inv_k2;
+    size_t out_idx = static_cast<size_t>(row) * woho + pos;
+    mu_z[out_idx] = s_mu * inv_k2;
+    var_z[out_idx] = s_var * inv_k4;
+    if (do_nu) nu_z[out_idx] = s_nu * inv_k4;
+}
+
+struct PoolBwdChannels {
+    const float *mu_out[2];
+    const float *var_out[2];
+    float *mu_in[2];
+    float *var_in[2];
+    int n_mu, n_var;
+};
+
+__global__ void avgpool2d_bwd_direct_cuda(
+    PoolBwdChannels ch, const float *__restrict__ jcb, int wi, int hi, int wo,
+    int ho, int ki, int stride, int pad_tl) {
+    // 2D grid: blockIdx.x = b * fi + c, blockIdx.y covers wi * hi
+    int row = blockIdx.x;
+    int wihi = wi * hi;
+    int pos = static_cast<int>(blockIdx.y) * blockDim.x + threadIdx.x;
+    if (pos >= wihi) return;
+
+    int ih = pos / wi;
+    int iw = pos - ih * wi;
+    int h_off = ih + pad_tl;
+    int w_off = iw + pad_tl;
+    int oh_min = (h_off - ki + 1 > 0) ? ((h_off - ki + stride) / stride) : 0;
+    int oh_max = min(ho - 1, h_off / stride);
+    int ow_min = (w_off - ki + 1 > 0) ? ((w_off - ki + stride) / stride) : 0;
+    int ow_max = min(wo - 1, w_off / stride);
+
+    size_t out_base = static_cast<size_t>(row) * wo * ho;
+    size_t in_idx = static_cast<size_t>(row) * wihi + pos;
+    float j = jcb[in_idx];
+    float inv_k2 = 1.0f / static_cast<float>(ki * ki);
+    float sc_mu = j * inv_k2;
+    float sc_var = sc_mu * sc_mu;
+
+    float smu[2] = {0.0f, 0.0f};
+    float svar[2] = {0.0f, 0.0f};
+    for (int oh = oh_min; oh <= oh_max; oh++) {
+        size_t o_row = out_base + static_cast<size_t>(oh) * wo;
+        for (int ow = ow_min; ow <= ow_max; ow++) {
+            size_t oidx = o_row + ow;
+            for (int c = 0; c < ch.n_mu; c++) smu[c] += ch.mu_out[c][oidx];
+            for (int c = 0; c < ch.n_var; c++) svar[c] += ch.var_out[c][oidx];
+        }
+    }
+    for (int c = 0; c < ch.n_mu; c++) ch.mu_in[c][in_idx] = smu[c] * sc_mu;
+    for (int c = 0; c < ch.n_var; c++) ch.var_in[c][in_idx] = svar[c] * sc_var;
+}
+}  // namespace
+
 void AvgPool2dCuda::forward(BaseHiddenStates &input_states,
                             BaseHiddenStates &output_states,
-                            BaseTempStates &temp_states)
-/*
- */
-{
-    // New poitner will point to the same memory location when casting
-    HiddenStateCuda *cu_input_states =
-        dynamic_cast<HiddenStateCuda *>(&input_states);
-    HiddenStateCuda *cu_output_states =
-        dynamic_cast<HiddenStateCuda *>(&output_states);
+                            BaseTempStates & /*temp_states*/) {
+    if (this->input_size != input_states.actual_size) {
+        LOG(LogLevel::ERROR,
+            "Input size mismatch: " + std::to_string(this->input_size) +
+                " vs " + std::to_string(input_states.actual_size));
+    }
+    auto *cu_in = dynamic_cast<HiddenStateCuda *>(&input_states);
+    auto *cu_out = dynamic_cast<HiddenStateCuda *>(&output_states);
 
     int batch_size = input_states.block_size;
     int seq_len = input_states.seq_len;
     int effective_batch = batch_size * seq_len;
-    unsigned int threads = this->num_cuda_threads;
 
-    if (this->pool_idx.size() == 0) {
-        this->lazy_index_init();
+    cu_out->width = this->out_width;
+    cu_out->height = this->out_height;
+    cu_out->depth = this->out_channels;
+    cu_out->block_size = batch_size;
+    cu_out->seq_len = seq_len;
+    cu_out->actual_size = this->output_size;
+
+    int pad_tl = (this->padding > 0 && this->padding_type != 2) ? this->padding : 0;
+    int woho = static_cast<int>(this->out_width * this->out_height);
+    int rows = effective_batch * static_cast<int>(this->in_channels);
+
+    const float *nu_a = nullptr;
+    float *nu_z = nullptr;
+    this->cf_nu_done = false;
+    if (this->cf_nu_in != nullptr && this->cf_nu_out != nullptr) {
+        nu_a = dynamic_cast<HiddenStateCuda *>(this->cf_nu_in)->d_var_a;
+        nu_z = dynamic_cast<HiddenStateCuda *>(this->cf_nu_out)->d_var_a;
+        this->cf_nu_done = true;
     }
 
-    // Assign output dimensions
-    cu_output_states->width = this->out_width;
-    cu_output_states->height = this->out_height;
-    cu_output_states->depth = this->out_channels;
-    cu_output_states->block_size = batch_size;
-    cu_output_states->seq_len = seq_len;
-    cu_output_states->actual_size = this->output_size;
+    dim3 grid(rows, (woho + POOL_THREADS - 1) / POOL_THREADS);
+    avgpool2d_fwd_direct_cuda<<<grid, POOL_THREADS>>>(
+        cu_in->d_mu_a, cu_in->d_var_a, nu_a, static_cast<int>(this->in_channels),
+        static_cast<int>(this->in_width), static_cast<int>(this->in_height),
+        static_cast<int>(this->out_width), static_cast<int>(this->out_height),
+        static_cast<int>(this->kernel_size), (this->stride <= 0 ? static_cast<int>(this->kernel_size) : this->stride), pad_tl,
+        cu_out->d_mu_a, cu_out->d_var_a, nu_z);
 
-    // Launch kernels
-    int woho = this->out_width * this->out_height;
-    int wihi = this->in_width * this->in_height;
-    int num_states = woho * this->out_channels * effective_batch;
-    int pad_idx_in = wihi * this->in_channels * effective_batch + 1;
-
-    unsigned int grid_size = (num_states + threads - 1) / threads;
-
-    if (this->overlap) {
-        avgpool2d_fwd_overlapped_mean_var_cuda<<<grid_size, threads>>>(
-            cu_input_states->d_mu_a, cu_input_states->d_var_a, this->d_pool_idx,
-            woho, wihi, this->kernel_size, num_states, pad_idx_in,
-            cu_output_states->d_mu_a, cu_output_states->d_var_a);
-    } else {
-        avgpool2d_fwd_mean_var_cuda<<<grid_size, threads>>>(
-            cu_input_states->d_mu_a, cu_input_states->d_var_a, this->d_pool_idx,
-            woho, wihi, this->kernel_size, num_states, cu_output_states->d_mu_a,
-            cu_output_states->d_var_a);
-    }
-
-    // Update backward state for inferring parameters
     if (this->training) {
-        this->store_states_for_training_cuda(*cu_input_states,
-                                             *cu_output_states);
+        this->store_states_for_training_cuda(*cu_in, *cu_out);
     }
 }
 
 void AvgPool2dCuda::backward(BaseDeltaStates &input_delta_states,
                              BaseDeltaStates &output_delta_states,
-                             BaseTempStates &temp_states, bool state_udapte)
-/**/
-{
-    // New poitner will point to the same memory location when casting
-    BackwardStateCuda *cu_next_bwd_states =
-        dynamic_cast<BackwardStateCuda *>(this->bwd_states.get());
-    DeltaStateCuda *cu_input_delta_states =
-        dynamic_cast<DeltaStateCuda *>(&input_delta_states);
-    DeltaStateCuda *cu_output_delta_states =
-        dynamic_cast<DeltaStateCuda *>(&output_delta_states);
+                             BaseTempStates & /*temp_states*/,
+                             bool state_udapte) {
+    if (!state_udapte) return;
+    auto *cu_bwd = dynamic_cast<BackwardStateCuda *>(this->bwd_states.get());
+    auto *cu_in = dynamic_cast<DeltaStateCuda *>(&input_delta_states);
+    auto *cu_out = dynamic_cast<DeltaStateCuda *>(&output_delta_states);
 
-    // Initialization
     int batch_size = input_delta_states.block_size;
     int seq_len = input_delta_states.seq_len;
     int effective_batch = batch_size * seq_len;
-    unsigned int num_threads = this->num_cuda_threads;
 
-    // Launch kernel
-    if (state_udapte) {
-        int woho = this->out_width * this->out_height;
-        int wihi = this->in_width * this->in_height;
-        int pad_out_idx = woho * this->out_channels * effective_batch + 1;
-        if (overlap) {
-            int num_in_states = this->in_width * this->in_height *
-                                this->in_channels * effective_batch;
-            unsigned int grid_size =
-                (num_in_states + num_threads - 1) / num_threads;
+    int n_mu = cu_in->cf_n_mu;
+    int n_var = cu_in->cf_n_var;
+    cu_out->cf_set_channels(n_mu, n_var);
 
-            avgpool2d_bwd_overlapped_delta_z_cuda<<<grid_size, num_threads>>>(
-                cu_next_bwd_states->d_jcb, cu_input_delta_states->d_delta_mu,
-                cu_input_delta_states->d_delta_var, this->d_z_ud_idx, woho,
-                wihi, this->kernel_size, this->col_z_ud, num_in_states,
-                pad_out_idx, cu_output_delta_states->d_delta_mu,
-                cu_output_delta_states->d_delta_var);
-
-        } else {
-            int kiwo = this->kernel_size * this->out_width;
-            int nums = wihi * this->in_channels * effective_batch / kiwo;
-            unsigned int grid_row = (kiwo + num_threads - 1) / num_threads;
-            unsigned int grid_col = (nums + num_threads - 1) / num_threads;
-            dim3 dim_grid(grid_col, grid_row);
-            dim3 dim_block(num_threads, num_threads);
-
-            avgpool2d_bwd_delta_z_cuda<<<dim_grid, dim_block>>>(
-                cu_next_bwd_states->d_jcb, cu_input_delta_states->d_delta_mu,
-                cu_input_delta_states->d_delta_var, this->out_width,
-                this->kernel_size, nums, cu_output_delta_states->d_delta_mu,
-                cu_output_delta_states->d_delta_var);
-        }
+    PoolBwdChannels ch{};
+    ch.n_mu = n_mu;
+    ch.n_var = n_var;
+    for (int c = 0; c < n_mu; c++) {
+        ch.mu_out[c] = cu_in->cf_mu(c);
+        ch.mu_in[c] = cu_out->cf_mu(c);
     }
+    for (int c = 0; c < n_var; c++) {
+        ch.var_out[c] = cu_in->cf_var(c);
+        ch.var_in[c] = cu_out->cf_var(c);
+    }
+
+    int pad_tl = (this->padding > 0 && this->padding_type != 2) ? this->padding : 0;
+    int wihi = static_cast<int>(this->in_width * this->in_height);
+    int rows = effective_batch * static_cast<int>(this->in_channels);
+    dim3 grid(rows, (wihi + POOL_THREADS - 1) / POOL_THREADS);
+    avgpool2d_bwd_direct_cuda<<<grid, POOL_THREADS>>>(
+        ch, cu_bwd->d_jcb, static_cast<int>(this->in_width),
+        static_cast<int>(this->in_height), static_cast<int>(this->out_width),
+        static_cast<int>(this->out_height), static_cast<int>(this->kernel_size),
+        (this->stride <= 0 ? static_cast<int>(this->kernel_size) : this->stride), pad_tl);
+}
+
+void AvgPool2dCuda::forward_movable_var(BaseHiddenStates &input_states,
+                                        BaseHiddenStates & /*output_states*/,
+                                        BaseTempStates &temp_states,
+                                        BaseHiddenStates &nu_in,
+                                        BaseHiddenStates &nu_out) {
+    if (this->cf_nu_done) {
+        this->cf_nu_done = false;
+        return;
+    }
+    this->capfree_movable_var_by_forward(input_states, temp_states, nu_in,
+                                         nu_out, true);
 }
 
 void AvgPool2dCuda::lazy_index_init()
@@ -332,9 +414,7 @@ void AvgPool2dCuda::avgpool2d_index_to_device()
 }
 
 void AvgPool2dCuda::preinit_layer() {
-    if (this->pool_idx.size() == 0) {
-        this->lazy_index_init();
-    }
+    // Direct-2D pooling requires no index tables
 }
 
 void AvgPool2dCuda::to(int device_idx_) { this->device_idx = device_idx_; }

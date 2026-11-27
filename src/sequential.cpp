@@ -1,7 +1,9 @@
 #include "../include/sequential.h"
 
+#include "../include/activation.h"
 #include "../include/attention.h"
 #include "../include/batchnorm_layer.h"
+#include "../include/capfree.h"
 #include "../include/common.h"
 #include "../include/config.h"
 #include "../include/conv2d_layer.h"
@@ -13,11 +15,16 @@
 #ifdef USE_CUDA
 #include <cuda_runtime.h>
 
+#include "../include/activation_cuda.cuh"
 #include "../include/attention_cuda.cuh"
 #include "../include/base_layer_cuda.cuh"
 #include "../include/batchnorm_layer_cuda.cuh"
+#include "../include/capfree_cat_cuda.cuh"
 #include "../include/resnet_block_cuda.cuh"
 #endif
+#include <cmath>
+#include <cstdlib>
+#include <limits>
 #include <functional>
 #include <memory>
 
@@ -276,19 +283,15 @@ void Sequential::set_threads(unsigned int num_threads)
     }
 }
 
-void Sequential::train()
-/*
- */
-{
+void Sequential::train() {
+    this->training = true;
     for (auto &layer : this->layers) {
         layer->train();
     }
 }
 
-void Sequential::eval()
-/*
- */
-{
+void Sequential::eval() {
+    this->training = false;
     for (auto &layer : this->layers) {
         layer->eval();
     }
@@ -308,7 +311,8 @@ std::string Sequential::get_device()
 }
 
 void Sequential::forward(const std::vector<float> &mu_x,
-                         const std::vector<float> &var_x) {
+                         const std::vector<float> &var_x,
+                         bool propagate_movable_variance) {
     int input_size = this->layers.front()->get_input_size();
 
     if (mu_x.size() % input_size != 0) {
@@ -320,15 +324,24 @@ void Sequential::forward(const std::vector<float> &mu_x,
     int batch_size = mu_x.size() / input_size;
     std::vector<int> shapes = {batch_size, input_size};
 
-    this->forward(mu_x, var_x, shapes);
+    this->forward_ptr(mu_x.data(), var_x.empty() ? nullptr : var_x.data(),
+                      mu_x.size(), var_x.size(), shapes,
+                      propagate_movable_variance);
 }
 
 void Sequential::forward(const std::vector<float> &mu_x,
                          const std::vector<float> &var_x,
-                         const std::vector<int> &shapes)
-/*
- */
-{
+                         const std::vector<int> &shapes,
+                         bool propagate_movable_variance) {
+    this->forward_ptr(mu_x.data(), var_x.empty() ? nullptr : var_x.data(),
+                      mu_x.size(), var_x.size(), shapes,
+                      propagate_movable_variance);
+}
+
+void Sequential::forward_ptr(const float *mu_x, const float *var_x,
+                             size_t n_mu, size_t n_var,
+                             const std::vector<int> &shapes,
+                             bool propagate_movable_variance) {
     if (shapes.size() < 2 || shapes.size() > 5) {
         LOG(LogLevel::ERROR,
             "Invalid shapes size: expected 2-5 dimensions, got " +
@@ -341,10 +354,6 @@ void Sequential::forward(const std::vector<float> &mu_x,
     int height = 1;
     int width = 1;
 
-    // 2D:[batch_size, input_size]
-    // 3D:[batch_size, seq_len, input_size]
-    // 4D:[batch_size, channels, height, width]
-    // 5D:[batch_size, seq_len, channels, height, width]
     switch (shapes.size()) {
         case 2:
             break;
@@ -366,16 +375,16 @@ void Sequential::forward(const std::vector<float> &mu_x,
 
     size_t expected_size = 1;
     for (int dim : shapes) {
-        expected_size *= dim;
+        expected_size *= static_cast<size_t>(dim);
     }
-    if (mu_x.size() != expected_size) {
+    if (n_mu != expected_size) {
         std::string msg = "Input size mismatch: expected " +
                           std::to_string(expected_size) + " from shapes [";
         for (size_t i = 0; i < shapes.size(); i++) {
             msg += std::to_string(shapes[i]);
             if (i + 1 < shapes.size()) msg += ", ";
         }
-        msg += "], got " + std::to_string(mu_x.size());
+        msg += "], got " + std::to_string(n_mu);
         LOG(LogLevel::ERROR, msg);
     }
 
@@ -390,6 +399,10 @@ void Sequential::forward(const std::vector<float> &mu_x,
         }
     }
 
+    if (this->training && this->input_delta_z_buffer == nullptr) {
+        this->init_delta_state_buffer();
+    }
+
     if (batch_size != this->z_buffer_block_size ||
         seq_len != this->z_buffer_seq_len) {
         int old_per_sample_size =
@@ -401,7 +414,7 @@ void Sequential::forward(const std::vector<float> &mu_x,
 
         this->input_z_buffer->set_size(this->z_buffer_size, batch_size);
         this->output_z_buffer->set_size(this->z_buffer_size, batch_size);
-        if (this->training) {
+        if (this->input_delta_z_buffer != nullptr) {
             this->input_delta_z_buffer->set_size(this->z_buffer_size,
                                                  batch_size);
             this->output_delta_z_buffer->set_size(this->z_buffer_size,
@@ -409,22 +422,52 @@ void Sequential::forward(const std::vector<float> &mu_x,
         }
     }
 
-    this->input_z_buffer->set_input_x(mu_x, var_x, batch_size, seq_len);
+#ifdef USE_CUDA
+    if (this->device == "cuda") {
+        auto *cu_in =
+            dynamic_cast<HiddenStateCuda *>(this->input_z_buffer.get());
+        cu_in->set_input_x_ptr(mu_x, (n_var > 0) ? var_x : nullptr, n_mu,
+                               batch_size, seq_len);
+    } else
+#endif
+    {
+        std::vector<float> mu_vec(mu_x, mu_x + n_mu);
+        std::vector<float> var_vec;
+        if (var_x != nullptr && n_var > 0) {
+            var_vec.assign(var_x, var_x + n_var);
+        }
+        this->input_z_buffer->set_input_x(mu_vec, var_vec, batch_size, seq_len);
+    }
 
     this->input_z_buffer->width = width;
     this->input_z_buffer->height = height;
     this->input_z_buffer->depth = channels;
 
+    bool use_nu =
+        this->capfree_enabled() && this->training && propagate_movable_variance;
+    if (use_nu) {
+        this->capfree_prepare_nu(n_mu, batch_size, seq_len);
+    }
+
     for (auto &layer : this->layers) {
         auto *current_layer = layer.get();
-
-        current_layer->forward(*this->input_z_buffer, *this->output_z_buffer,
-                               *this->temp_states);
-
+        if (use_nu) {
+            capfree_forward_layer(*current_layer, *this->input_z_buffer,
+                                  *this->output_z_buffer, *this->temp_states,
+                                  this->nu_in_buffer.get(),
+                                  this->nu_out_buffer.get());
+            std::swap(this->nu_in_buffer, this->nu_out_buffer);
+        } else {
+            current_layer->forward(*this->input_z_buffer,
+                                   *this->output_z_buffer, *this->temp_states);
+        }
         std::swap(this->input_z_buffer, this->output_z_buffer);
     }
 
     std::swap(this->output_z_buffer, this->input_z_buffer);
+    if (use_nu) {
+        std::swap(this->nu_out_buffer, this->nu_in_buffer);
+    }
     this->output_z_buffer->host_stale = this->device.compare("cuda") == 0;
 }
 
@@ -556,7 +599,7 @@ void Sequential::set_output_indices(const std::vector<int> &unit_idx, int n_obs)
 }
 
 void Sequential::set_tf32(bool on)
-/*TF32 tensor cores for the cuBLAS GEMMs of every CUDA linear projection.
+/*TF32 tensor cores for the cuBLAS GEMMs of every CUDA Conv2d and Linear layer.
 Applies to the current layers, so call it after to_device.
  */
 {
@@ -564,6 +607,704 @@ Applies to the current layers, so call it after to_device.
         for_each_leaf_layer(layer.get(),
                             [on](BaseLayer &leaf) { leaf.set_tf32(on); });
     }
+}
+
+void Sequential::set_lowrank_norm(bool on)
+/*Enable or disable exact low-rank normalization Jacobians (Rank-2 BN/LN,
+Rank-1 RMSNorm/Attention Softmax) on all leaf layers.
+ */
+{
+    for (auto &layer : this->layers) {
+        for_each_leaf_layer(
+            layer.get(), [on](BaseLayer &leaf) { leaf.set_lowrank_norm(on); });
+    }
+}
+
+void Sequential::set_batch_update(const std::string &rule) {
+    if (rule != "capped" && rule != "capfree" && rule != "capfree_var") {
+        LOG(LogLevel::ERROR,
+            "Invalid batch_update: [" + rule +
+                "]. Options: capped, capfree, capfree_var.");
+    }
+    this->batch_update = rule;
+    this->capfree_stats.clear();
+}
+
+void Sequential::set_capfree_obs_mode(const std::string &mode) {
+    if (mode != "gaussian" && mode != "rank1" && mode != "categorical") {
+        LOG(LogLevel::ERROR,
+            "Invalid capfree_obs_mode: [" + mode +
+                "]. Options: gaussian, rank1, categorical.");
+    }
+    this->capfree_obs_mode = mode;
+}
+
+bool Sequential::capfree_enabled() const {
+    return this->batch_update != "capped";
+}
+
+bool Sequential::capfree_use_fused() const {
+    if (this->device != "cuda") return false;
+    const char *env = std::getenv("CUTAGI_CAPFREE_FUSED");
+    if (env != nullptr && env[0] == '0') return false;
+    for (const auto &layer : this->layers) {
+        if (!layer->capfree_fused_supported()) return false;
+    }
+    return true;
+}
+
+void Sequential::capfree_prepare_nu(size_t n_in, int batch_size, int seq_len) {
+    if (this->nu_in_buffer == nullptr) {
+        if (this->device == "cpu") {
+            this->nu_in_buffer = std::make_shared<BaseHiddenStates>(
+                this->z_buffer_size, batch_size, this->device_idx);
+            this->nu_out_buffer = std::make_shared<BaseHiddenStates>(
+                this->z_buffer_size, batch_size, this->device_idx);
+        }
+#ifdef USE_CUDA
+        else {
+            this->nu_in_buffer = std::make_shared<HiddenStateCuda>(
+                this->z_buffer_size, batch_size, this->device_idx);
+            this->nu_out_buffer = std::make_shared<HiddenStateCuda>(
+                this->z_buffer_size, batch_size, this->device_idx);
+        }
+#endif
+    } else {
+        this->nu_in_buffer->set_size(this->z_buffer_size, batch_size);
+        this->nu_out_buffer->set_size(this->z_buffer_size, batch_size);
+    }
+    this->nu_in_buffer->seq_len = seq_len;
+    this->nu_out_buffer->seq_len = seq_len;
+
+    if (this->device == "cpu") {
+        std::fill(this->nu_in_buffer->var_a.begin(),
+                  this->nu_in_buffer->var_a.begin() + n_in, 0.0f);
+    }
+#ifdef USE_CUDA
+    else {
+        auto *cu_nu =
+            dynamic_cast<HiddenStateCuda *>(this->nu_in_buffer.get());
+        cudaMemsetAsync(cu_nu->d_var_a, 0, n_in * sizeof(float));
+    }
+#endif
+}
+
+void Sequential::capfree_set_output_delta(const std::vector<float> &delta_mu,
+                                          const std::vector<float> &delta_var) {
+    size_t n = delta_mu.size();
+    auto &buffer = *this->input_delta_z_buffer;
+#ifdef USE_CUDA
+    if (this->device == "cuda") {
+        auto *cu_delta = dynamic_cast<DeltaStateCuda *>(&buffer);
+        cudaMemcpy(cu_delta->d_delta_mu, delta_mu.data(), n * sizeof(float),
+                   cudaMemcpyHostToDevice);
+        cudaMemcpy(cu_delta->d_delta_var, delta_var.data(), n * sizeof(float),
+                   cudaMemcpyHostToDevice);
+        return;
+    }
+#endif
+    std::copy(delta_mu.begin(), delta_mu.end(), buffer.delta_mu.begin());
+    std::copy(delta_var.begin(), delta_var.end(), buffer.delta_var.begin());
+}
+
+void Sequential::capfree_set_output_channels(
+    const std::vector<float> &delta_mu, const std::vector<float> &delta_var,
+    int n_mu, int n_var) {
+#ifdef USE_CUDA
+    auto *cu_in =
+        dynamic_cast<DeltaStateCuda *>(this->input_delta_z_buffer.get());
+    auto *cu_out =
+        dynamic_cast<DeltaStateCuda *>(this->output_delta_z_buffer.get());
+    size_t n = delta_mu.size() / static_cast<size_t>(n_mu);
+    cu_in->cf_set_channels(n_mu, n_var);
+    cu_out->cf_set_channels(n_mu, n_var);
+    for (int c = 0; c < n_mu; c++) {
+        cudaMemcpy(cu_in->cf_mu(c), delta_mu.data() + c * n, n * sizeof(float),
+                   cudaMemcpyHostToDevice);
+    }
+    for (int c = 0; c < n_var; c++) {
+        cudaMemcpy(cu_in->cf_var(c), delta_var.data() + c * n,
+                   n * sizeof(float), cudaMemcpyHostToDevice);
+    }
+#endif
+}
+
+void Sequential::capfree_finish_step(double numer, double denom_noise,
+                                     double r_dot_u_val, double noise_val,
+                                     double cat_h_eff, double cat_nuh_min,
+                                     bool is_cat_ep) {
+    double q = 0.0;
+    bool layer_alpha_on = (this->device == "cuda" &&
+                           this->capfree_layer_alpha_mode > 0 &&
+                           this->capfree_layer_alpha_p != 0.0f);
+    std::vector<BaseLayer *> la_leaves;
+    std::vector<float> la_w;
+    float la_wmin = 1.0f, la_wmax = 1.0f;
+
+#ifdef USE_CUDA
+    if (layer_alpha_on) {
+        for (auto &layer : this->layers) {
+            if (layer->param_update) layer->capfree_collect_leaves(la_leaves);
+        }
+        size_t L = la_leaves.size();
+        std::vector<double> q_leaves(L, 0.0);
+        if (L > 0) {
+            double *d_q = capfree_cuda_energy_vec_reset(L);
+            for (size_t i = 0; i < L; i++) {
+                la_leaves[i]->capfree_energy_into(d_q + i);
+            }
+            capfree_cuda_energy_vec_read(d_q, q_leaves);
+        }
+        for (size_t i = 0; i < L; i++) q += q_leaves[i];
+
+        la_w.assign(L, 1.0f);
+        int mode = this->capfree_layer_alpha_mode;
+        double p = static_cast<double>(this->capfree_layer_alpha_p);
+        double clip =
+            std::max(1.0, static_cast<double>(this->capfree_layer_alpha_clip));
+        std::vector<bool> active(L, false);
+        std::vector<double> dens(L, 0.0);
+        double log_sum = 0.0;
+        int n_act = 0;
+        double q_act = 0.0;
+        for (size_t i = 0; i < L; i++) {
+            size_t ni = la_leaves[i]->num_weights +
+                        (la_leaves[i]->bias ? la_leaves[i]->num_biases : 0);
+            bool is_act = (mode == 2)
+                              ? (ni > 0)
+                              : (la_leaves[i]->get_layer_type() ==
+                                 LayerType::Conv2d);
+            active[i] = is_act;
+            if (!is_act) continue;
+            q_act += q_leaves[i];
+            if (q_leaves[i] > 0.0 && std::isfinite(q_leaves[i])) {
+                double d = q_leaves[i] /
+                           static_cast<double>(std::max<size_t>(ni, 1));
+                if (d > 0.0 && std::isfinite(d)) {
+                    dens[i] = d;
+                    log_sum += std::log(d);
+                    n_act++;
+                }
+            }
+        }
+        if (n_act > 0 && q_act > 0.0) {
+            double gmean = std::exp(log_sum / n_act);
+            double denom_w = 0.0;
+            for (size_t i = 0; i < L; i++) {
+                if (!active[i]) continue;
+                double wi = 1.0;
+                if (dens[i] > 0.0) {
+                    wi = std::pow(gmean / dens[i], p);
+                    wi = std::min(std::max(wi, 1.0 / clip), clip);
+                }
+                la_w[i] = static_cast<float>(wi);
+                denom_w += wi * wi * q_leaves[i];
+            }
+            if (denom_w > 0.0 && std::isfinite(denom_w)) {
+                double sc = std::sqrt(q_act / denom_w);
+                la_wmin = 1e30f;
+                la_wmax = 0.0f;
+                for (size_t i = 0; i < L; i++) {
+                    if (!active[i]) continue;
+                    la_w[i] = static_cast<float>(la_w[i] * sc);
+                    if (la_w[i] < la_wmin) la_wmin = la_w[i];
+                    if (la_w[i] > la_wmax) la_wmax = la_w[i];
+                }
+            }
+        }
+    } else
+#endif
+    {
+#ifdef USE_CUDA
+        if (this->device == "cuda") capfree_cuda_energy_reset();
+#endif
+        for (auto &layer : this->layers) {
+            if (layer->param_update) q += layer->capfree_energy();
+        }
+#ifdef USE_CUDA
+        if (this->device == "cuda") q += capfree_cuda_energy_total();
+#endif
+    }
+
+    double denom =
+        is_cat_ep ? (std::max(cat_h_eff * q, cat_nuh_min) + denom_noise)
+                  : (q + denom_noise);
+    float alpha = 0.0f;
+    if (denom > 0.0 && std::isfinite(denom)) {
+        alpha = static_cast<float>(numer / denom);
+    }
+    if (!std::isfinite(alpha)) alpha = 0.0f;
+
+    float var_scale =
+        (this->batch_update == "capfree_var") ? std::min(alpha, 1.0f) : 1.0f;
+    float alpha_mean = alpha * this->capfree_step_scale;
+
+#ifdef USE_CUDA
+    if (this->device == "cuda") {
+        capfree_cuda_set_extras(this->capfree_wd, this->capfree_wd_bn,
+                                this->capfree_bn_mult,
+                                this->capfree_prec_forget,
+                                this->capfree_prec_temp,
+                                this->capfree_prec_forget_head,
+                                this->capfree_prec_temp_head);
+    }
+#endif
+    if (layer_alpha_on) {
+        for (size_t i = 0; i < la_leaves.size(); i++) {
+            la_leaves[i]->capfree_apply(alpha_mean * la_w[i], var_scale);
+        }
+    } else {
+        for (auto &layer : this->layers) {
+            if (layer->param_update) {
+                layer->capfree_apply(alpha_mean, var_scale);
+            }
+        }
+    }
+#ifdef USE_CUDA
+    if (this->device == "cuda") {
+        capfree_cuda_set_extras(0.0f, 0.0f, 1.0f, 0.0f, 1.0f, -1.0f, -1.0f);
+    }
+#endif
+
+    this->capfree_stats.clear();
+    this->capfree_stats["alpha"] = alpha;
+    this->capfree_stats["Q"] = static_cast<float>(q);
+    this->capfree_stats["r_dot_u"] = static_cast<float>(r_dot_u_val);
+    this->capfree_stats["noise"] = static_cast<float>(noise_val);
+    if (layer_alpha_on) {
+        this->capfree_stats["la_wmin"] = la_wmin;
+        this->capfree_stats["la_wmax"] = la_wmax;
+    }
+}
+
+void Sequential::capfree_update(const std::vector<float> &mu_obs,
+                                const std::vector<float> &var_obs,
+                                const std::vector<int> &selected_idx) {
+    if (!this->capfree_enabled()) {
+        LOG(LogLevel::ERROR,
+            "capfree_update requires batch_update = 'capfree'.");
+    }
+    if (this->nu_out_buffer == nullptr) {
+        LOG(LogLevel::ERROR,
+            "capfree_update requires a forward pass in training mode first.");
+    }
+    auto &out = *this->output_z_buffer;
+    int B = out.block_size * out.seq_len;
+    int C = out.actual_size;
+    int n = B * C;
+
+    this->input_delta_z_buffer->block_size = out.block_size;
+    this->input_delta_z_buffer->seq_len = out.seq_len;
+    this->input_delta_z_buffer->actual_size = out.actual_size;
+    this->output_delta_z_buffer->block_size = out.block_size;
+    this->output_delta_z_buffer->seq_len = out.seq_len;
+
+    bool use_cat_ep =
+        (this->capfree_obs_mode == "categorical" && selected_idx.empty());
+
+#ifdef USE_CUDA
+    // Fast GPU-native Exact Categorical Laplace-EP (zero D2H of logits/probs)
+    if (use_cat_ep && this->device == "cuda") {
+        if (static_cast<int>(mu_obs.size()) != n ||
+            static_cast<int>(var_obs.size()) != n) {
+            LOG(LogLevel::ERROR, "capfree_update: expected " +
+                                     std::to_string(n) + " observations, got " +
+                                     std::to_string(mu_obs.size()));
+        }
+        auto *cu_out = dynamic_cast<HiddenStateCuda *>(&out);
+        auto *cu_pre =
+            dynamic_cast<HiddenStateCuda *>(this->input_z_buffer.get());
+        auto *cu_pnu =
+            dynamic_cast<HiddenStateCuda *>(this->nu_in_buffer.get());
+        auto *cu_din =
+            dynamic_cast<DeltaStateCuda *>(this->input_delta_z_buffer.get());
+        auto *cu_dout =
+            dynamic_cast<DeltaStateCuda *>(this->output_delta_z_buffer.get());
+
+        CatEpStats st;
+        if (this->capfree_use_fused()) {
+            cu_din->cf_set_channels(1, 2);
+            cu_dout->cf_set_channels(1, 2);
+            st = capfree_cat_ep_dense_cuda(cu_out->d_mu_a, cu_pre->d_var_a,
+                                           cu_pnu->d_var_a, mu_obs.data(),
+                                           var_obs.data(), n, cu_din->cf_mu(0),
+                                           cu_din->cf_var(0),
+                                           cu_din->cf_var(1));
+            for (auto &layer : this->layers) {
+                if (layer->param_update) layer->capfree_begin_fused();
+            }
+            this->backward();
+            for (auto &layer : this->layers) {
+                if (layer->param_update) layer->capfree_hold_fused();
+            }
+            cu_din->cf_release();
+            cu_dout->cf_release();
+        } else {
+            st = capfree_cat_ep_dense_cuda(cu_out->d_mu_a, cu_pre->d_var_a,
+                                           cu_pnu->d_var_a, mu_obs.data(),
+                                           var_obs.data(), n,
+                                           cu_din->d_delta_mu,
+                                           cu_din->d_delta_var, nullptr);
+            this->backward();
+            for (auto &layer : this->layers) {
+                if (layer->param_update) layer->capfree_hold_deltas();
+            }
+            capfree_cat_ep_floor_cuda(cu_out->d_mu_a, cu_pre->d_var_a,
+                                      cu_pnu->d_var_a, 1.0f, var_obs.data(), n,
+                                      cu_din->d_delta_mu, cu_din->d_delta_var);
+            this->backward();
+            for (auto &layer : this->layers) {
+                if (layer->param_update) layer->capfree_store_floor();
+            }
+        }
+        double h_eff = (st.sum_u2 > 0.0) ? (st.sum_hu2 / st.sum_u2) : 0.0;
+        this->capfree_finish_step(st.sum_num, st.sum_npsi, st.sum_num,
+                                  st.sum_npsi, h_eff, st.sum_nuh, true);
+        return;
+    }
+#endif
+
+    CapFreeMessage msg;
+    msg.batch_size = B;
+    msg.num_outputs = C;
+
+    float nan = std::numeric_limits<float>::quiet_NaN();
+    msg.y.assign(n, nan);
+    msg.var_v.assign(n, nan);
+    if (selected_idx.empty()) {
+        if (static_cast<int>(mu_obs.size()) != n ||
+            static_cast<int>(var_obs.size()) != n) {
+            LOG(LogLevel::ERROR, "capfree_update: expected " +
+                                     std::to_string(n) + " observations, got " +
+                                     std::to_string(mu_obs.size()));
+        }
+        msg.y = mu_obs;
+        msg.var_v = var_obs;
+    } else {
+        if (var_obs.size() != mu_obs.size()) {
+            LOG(LogLevel::ERROR,
+                "capfree_update: mu_obs and var_obs sizes differ.");
+        }
+        int n_enc = static_cast<int>(selected_idx.size()) / B;
+        for (int b = 0; b < B; b++) {
+            for (int k = 0; k < n_enc; k++) {
+                int col = b * n_enc + k;
+                int i = b * C + selected_idx[col] - 1;
+                msg.y[i] = mu_obs[col];
+                msg.var_v[i] = var_obs[col];
+            }
+        }
+    }
+
+    msg.mu_z.resize(n);
+    msg.var_z.resize(n);
+    msg.jcb.resize(n);
+    msg.nu.resize(n);
+#ifdef USE_CUDA
+    if (this->device == "cuda") {
+        auto *cu_out = dynamic_cast<HiddenStateCuda *>(&out);
+        auto *cu_nu =
+            dynamic_cast<HiddenStateCuda *>(this->nu_out_buffer.get());
+        cudaMemcpy(msg.mu_z.data(), cu_out->d_mu_a, n * sizeof(float),
+                   cudaMemcpyDeviceToHost);
+        cudaMemcpy(msg.var_z.data(), cu_out->d_var_a, n * sizeof(float),
+                   cudaMemcpyDeviceToHost);
+        cudaMemcpy(msg.jcb.data(), cu_out->d_jcb, n * sizeof(float),
+                   cudaMemcpyDeviceToHost);
+        cudaMemcpy(msg.nu.data(), cu_nu->d_var_a, n * sizeof(float),
+                   cudaMemcpyDeviceToHost);
+    } else
+#endif
+    {
+        std::copy(out.mu_a.begin(), out.mu_a.begin() + n, msg.mu_z.begin());
+        std::copy(out.var_a.begin(), out.var_a.begin() + n, msg.var_z.begin());
+        std::copy(out.jcb.begin(), out.jcb.begin() + n, msg.jcb.begin());
+        std::copy(this->nu_out_buffer->var_a.begin(),
+                  this->nu_out_buffer->var_a.begin() + n, msg.nu.begin());
+    }
+
+    msg.compute();
+
+    std::vector<float> ch_mu(static_cast<size_t>(n), 0.0f);
+    std::vector<float> ch_var(2 * static_cast<size_t>(n), 0.0f);
+    double cat_r_u = 0.0, cat_noise_e = 0.0, cat_h_eff = 1.0,
+           cat_nuh_min = 0.0;
+
+    if (use_cat_ep) {
+        auto &pre_buf = *this->input_z_buffer;
+        auto &pre_nu = *this->nu_in_buffer;
+        double sum_u2 = 0.0, sum_hu2 = 0.0, sum_num = 0.0, sum_npsi = 0.0,
+               sum_nuh = 0.0;
+        for (int i = 0; i < n; i++) {
+            if (!msg.valid[i]) continue;
+            double p =
+                std::min(std::max(static_cast<double>(msg.mu_z[i]), 0.0), 1.0);
+            double y = static_cast<double>(msg.y[i]);
+            double tau = std::max(static_cast<double>(msg.var_v[i]), 1e-12);
+            double vz = std::max(static_cast<double>(pre_buf.var_a[i]), 0.0);
+            double nuz = std::min(
+                std::max(static_cast<double>(pre_nu.var_a[i]), 0.0), vz);
+            double psiz = std::max(vz - nuz, 0.0);
+            double h = p * (1.0 - p) / tau;
+            double denom_i = 1.0 + vz * h;
+            double denom_f = 1.0 + psiz * h;
+            double u = (y - p) / (tau * denom_i);
+            ch_mu[i] = static_cast<float>(u);
+            ch_var[i] = -static_cast<float>(h / denom_i);
+            ch_var[n + i] = -static_cast<float>(h / denom_f);
+            double u2 = u * u;
+            sum_u2 += u2;
+            sum_hu2 += h * u2;
+            sum_num += denom_i * u2;
+            sum_npsi += denom_f * u2;
+            sum_nuh += nuz * h * u2;
+        }
+        cat_r_u = sum_num;
+        cat_noise_e = sum_npsi;
+        cat_nuh_min = sum_nuh;
+        cat_h_eff = (sum_u2 > 0.0) ? (sum_hu2 / sum_u2) : 0.0;
+    } else if (this->capfree_obs_mode == "rank1" && selected_idx.empty()) {
+        std::vector<float> remax_cdfn, remax_mu_mt;
+        bool is_remax = false;
+        if (!this->layers.empty()) {
+#ifdef USE_CUDA
+            if (auto *rc = dynamic_cast<RemaxCuda *>(
+                    this->layers.back().get())) {
+                remax_cdfn.resize(n);
+                remax_mu_mt.resize(B);
+                cudaMemcpy(remax_cdfn.data(), rc->d_jcb_m, n * sizeof(float),
+                           cudaMemcpyDeviceToHost);
+                cudaMemcpy(remax_mu_mt.data(), rc->d_mu_mt, B * sizeof(float),
+                           cudaMemcpyDeviceToHost);
+                is_remax = true;
+            }
+#endif
+            if (!is_remax) {
+                if (auto *rh =
+                        dynamic_cast<Remax *>(this->layers.back().get())) {
+                    remax_cdfn.assign(rh->jcb_m.begin(),
+                                      rh->jcb_m.begin() + n);
+                    remax_mu_mt.assign(rh->mu_mt.begin(),
+                                       rh->mu_mt.begin() + B);
+                    is_remax = true;
+                }
+            }
+        }
+        for (int b = 0; b < B; b++) {
+            double u_bar = 0.0, s_bar = 0.0, sf_bar = 0.0;
+            for (int c = 0; c < C; c++) {
+                int i = b * C + c;
+                if (!msg.valid[i]) continue;
+                double p = std::min(
+                    std::max(static_cast<double>(msg.mu_z[i]), 0.0), 1.0);
+                u_bar += p * msg.u[i];
+                s_bar += p * p * msg.s[i];
+                sf_bar += p * p * msg.s_floor[i];
+            }
+            double mt = is_remax ? std::max(static_cast<double>(remax_mu_mt[b]),
+                                            1e-6)
+                                 : 1.0;
+            for (int c = 0; c < C; c++) {
+                int i = b * C + c;
+                if (!msg.valid[i]) continue;
+                double p = std::min(
+                    std::max(static_cast<double>(msg.mu_z[i]), 0.0), 1.0);
+                double jr = is_remax ? (static_cast<double>(remax_cdfn[i]) / mt)
+                                     : p;
+                double j = jr * (1.0 - p);
+                ch_mu[i] = static_cast<float>(jr * (msg.u[i] - u_bar));
+                double off_s = std::max(s_bar - p * p * msg.s[i], 0.0);
+                double off_sf = std::max(sf_bar - p * p * msg.s_floor[i], 0.0);
+                ch_var[i] =
+                    -static_cast<float>(j * j * msg.s[i] + jr * jr * off_s);
+                ch_var[n + i] = -static_cast<float>(j * j * msg.s_floor[i] +
+                                                    jr * jr * off_sf);
+            }
+        }
+    } else {
+        for (int i = 0; i < n; i++) {
+            if (!msg.valid[i]) continue;
+            float j = msg.jcb[i];
+            ch_mu[i] = j * msg.u[i];
+            ch_var[i] = -j * j * msg.s[i];
+            ch_var[n + i] = -j * j * msg.s_floor[i];
+        }
+    }
+
+    if (this->capfree_use_fused()) {
+        this->capfree_set_output_channels(ch_mu, ch_var, 1, 2);
+        for (auto &layer : this->layers) {
+            if (layer->param_update) layer->capfree_begin_fused();
+        }
+        this->backward();
+        for (auto &layer : this->layers) {
+            if (layer->param_update) layer->capfree_hold_fused();
+        }
+#ifdef USE_CUDA
+        dynamic_cast<DeltaStateCuda *>(this->input_delta_z_buffer.get())
+            ->cf_release();
+        dynamic_cast<DeltaStateCuda *>(this->output_delta_z_buffer.get())
+            ->cf_release();
+#endif
+    } else {
+        std::vector<float> var_main(ch_var.begin(), ch_var.begin() + n);
+        this->capfree_set_output_delta(ch_mu, var_main);
+        this->backward();
+        for (auto &layer : this->layers) {
+            if (layer->param_update) layer->capfree_hold_deltas();
+        }
+        std::vector<float> zeros(n, 0.0f);
+        std::vector<float> var_floor(ch_var.begin() + n, ch_var.end());
+        this->capfree_set_output_delta(zeros, var_floor);
+        this->backward();
+        for (auto &layer : this->layers) {
+            if (layer->param_update) layer->capfree_store_floor();
+        }
+    }
+
+    if (use_cat_ep) {
+        this->capfree_finish_step(cat_r_u, cat_noise_e, cat_r_u, cat_noise_e,
+                                  cat_h_eff, cat_nuh_min, true);
+    } else {
+        this->capfree_finish_step(msg.r_dot_u, msg.noise_energy, msg.r_dot_u,
+                                  msg.noise_energy, 1.0, 0.0, false);
+    }
+}
+
+void Sequential::capfree_update_categorical(const std::vector<int> &labels,
+                                            float tau) {
+    if (!this->capfree_enabled()) {
+        LOG(LogLevel::ERROR,
+            "capfree_update_categorical requires batch_update = 'capfree'.");
+    }
+    if (this->nu_out_buffer == nullptr) {
+        LOG(LogLevel::ERROR,
+            "capfree_update_categorical requires a training forward pass.");
+    }
+    auto &out = *this->output_z_buffer;
+    int B = out.block_size * out.seq_len;
+    int C = out.actual_size;
+    int n = B * C;
+    if (static_cast<int>(labels.size()) != B) {
+        LOG(LogLevel::ERROR, "capfree_update_categorical: expected " +
+                                 std::to_string(B) + " labels, got " +
+                                 std::to_string(labels.size()));
+    }
+
+    this->input_delta_z_buffer->block_size = out.block_size;
+    this->input_delta_z_buffer->seq_len = out.seq_len;
+    this->input_delta_z_buffer->actual_size = out.actual_size;
+    this->output_delta_z_buffer->block_size = out.block_size;
+    this->output_delta_z_buffer->seq_len = out.seq_len;
+
+#ifdef USE_CUDA
+    if (this->device == "cuda") {
+        auto *cu_out = dynamic_cast<HiddenStateCuda *>(&out);
+        auto *cu_pre =
+            dynamic_cast<HiddenStateCuda *>(this->input_z_buffer.get());
+        auto *cu_pnu =
+            dynamic_cast<HiddenStateCuda *>(this->nu_in_buffer.get());
+        auto *cu_din =
+            dynamic_cast<DeltaStateCuda *>(this->input_delta_z_buffer.get());
+        auto *cu_dout =
+            dynamic_cast<DeltaStateCuda *>(this->output_delta_z_buffer.get());
+
+        CatEpStats st;
+        if (this->capfree_use_fused()) {
+            cu_din->cf_set_channels(1, 2);
+            cu_dout->cf_set_channels(1, 2);
+            st = capfree_cat_ep_labels_cuda(
+                cu_out->d_mu_a, cu_pre->d_var_a, cu_pnu->d_var_a, labels.data(),
+                tau, B, C, cu_din->cf_mu(0), cu_din->cf_var(0),
+                cu_din->cf_var(1));
+            for (auto &layer : this->layers) {
+                if (layer->param_update) layer->capfree_begin_fused();
+            }
+            this->backward();
+            for (auto &layer : this->layers) {
+                if (layer->param_update) layer->capfree_hold_fused();
+            }
+            cu_din->cf_release();
+            cu_dout->cf_release();
+        } else {
+            st = capfree_cat_ep_labels_cuda(cu_out->d_mu_a, cu_pre->d_var_a,
+                                            cu_pnu->d_var_a, labels.data(), tau,
+                                            B, C, cu_din->d_delta_mu,
+                                            cu_din->d_delta_var, nullptr);
+            this->backward();
+            for (auto &layer : this->layers) {
+                if (layer->param_update) layer->capfree_hold_deltas();
+            }
+            capfree_cat_ep_floor_cuda(cu_out->d_mu_a, cu_pre->d_var_a,
+                                      cu_pnu->d_var_a, tau, nullptr, n,
+                                      cu_din->d_delta_mu, cu_din->d_delta_var);
+            this->backward();
+            for (auto &layer : this->layers) {
+                if (layer->param_update) layer->capfree_store_floor();
+            }
+        }
+        double h_eff = (st.sum_u2 > 0.0) ? (st.sum_hu2 / st.sum_u2) : 0.0;
+        this->capfree_finish_step(st.sum_num, st.sum_npsi, st.sum_num,
+                                  st.sum_npsi, h_eff, st.sum_nuh, true);
+        return;
+    }
+#endif
+    std::vector<float> y(n, 0.0f), var_v(n, tau);
+    for (int b = 0; b < B; b++) {
+        int c = labels[b];
+        if (c >= 0 && c < C) y[b * C + c] = 1.0f;
+    }
+    std::string prev = this->capfree_obs_mode;
+    this->capfree_obs_mode = "categorical";
+    this->capfree_update(y, var_v);
+    this->capfree_obs_mode = prev;
+}
+
+std::tuple<float, float, float> Sequential::categorical_metrics(
+    const std::vector<int> &labels) {
+    auto &out = *this->output_z_buffer;
+    int B = out.block_size * out.seq_len;
+    int C = out.actual_size;
+#ifdef USE_CUDA
+    if (this->device == "cuda") {
+        auto *cu_out = dynamic_cast<HiddenStateCuda *>(&out);
+        CatMetrics m =
+            capfree_cat_metrics_cuda(cu_out->d_mu_a, labels.data(), B, C);
+        return {m.ce_loss, m.err_rate, m.prob_sum};
+    }
+#endif
+    double ce = 0.0, errs = 0.0, psum = 0.0;
+    int valid = 0;
+    for (int b = 0; b < B; b++) {
+        int y = labels[b];
+        if (y < 0 || y >= C) continue;
+        const float *row = out.mu_a.data() + static_cast<size_t>(b) * C;
+        int best = 0;
+        float best_p = row[0];
+        double rsum = 0.0;
+        for (int c = 0; c < C; c++) {
+            rsum += row[c];
+            if (row[c] > best_p) {
+                best_p = row[c];
+                best = c;
+            }
+        }
+        ce += -std::log(std::max(static_cast<double>(row[y]), 1e-12));
+        if (best != y) errs += 1.0;
+        psum += rsum;
+        valid++;
+    }
+    float inv = valid > 0 ? (1.0f / valid) : 0.0f;
+    return {static_cast<float>(ce * inv), static_cast<float>(errs * inv),
+            static_cast<float>(psum * inv)};
+}
+
+std::vector<float> Sequential::capfree_norm_project(int mode) {
+    std::vector<float> norms;
+    for (auto &layer : this->layers) {
+        if (layer->param_update) layer->capfree_norm_project(mode, norms);
+    }
+    return norms;
 }
 
 void Sequential::set_var_decay(float tau, float min_gain)
@@ -656,6 +1397,13 @@ void Sequential::set_delta_z(std::vector<float> &delta_mu,
 {
     this->input_delta_z_buffer->delta_mu = delta_mu;
     this->input_delta_z_buffer->delta_var = delta_var;
+    if (this->output_z_buffer != nullptr) {
+        this->input_delta_z_buffer->block_size = this->output_z_buffer->block_size;
+        this->input_delta_z_buffer->seq_len = this->output_z_buffer->seq_len;
+        this->input_delta_z_buffer->actual_size = this->output_z_buffer->actual_size;
+        this->output_delta_z_buffer->block_size = this->output_z_buffer->block_size;
+        this->output_delta_z_buffer->seq_len = this->output_z_buffer->seq_len;
+    }
 
 #ifdef USE_CUDA
     if (this->device.compare("cuda") == 0) {
@@ -935,29 +1683,62 @@ void Sequential::params_from(const Sequential &model_ref) {
     }
 }
 
-// Python Wrapper
+// Python Wrapper (zero-copy into CUDA pinned staging buffer)
 void Sequential::forward_py(pybind11::array_t<float> mu_a_np,
-                            pybind11::array_t<float> var_a_np) {
-    auto mu_a_buf = mu_a_np.request();
-    float *mu_a_ptr = static_cast<float *>(mu_a_buf.ptr);
-    std::vector<float> mu_a(mu_a_ptr, mu_a_ptr + mu_a_buf.size);
+                            pybind11::array_t<float> var_a_np,
+                            bool propagate_movable_variance) {
+    auto mu_c = pybind11::array_t<float, pybind11::array::c_style |
+                                             pybind11::array::forcecast>::
+        ensure(mu_a_np);
+    auto mu_a_buf = mu_c.request();
+    const float *mu_a_ptr = static_cast<const float *>(mu_a_buf.ptr);
+    size_t n_mu = static_cast<size_t>(mu_a_buf.size);
 
-    std::vector<float> var_a;
+    pybind11::array_t<float,
+                      pybind11::array::c_style | pybind11::array::forcecast>
+        var_c;
+    const float *var_a_ptr = nullptr;
+    size_t n_var = 0;
     if (var_a_np.size() > 0) {
-        auto var_a_buf = var_a_np.request();
-        float *var_a_ptr = static_cast<float *>(var_a_buf.ptr);
-        var_a.assign(var_a_ptr, var_a_ptr + var_a_buf.size);
+        var_c = pybind11::array_t<float, pybind11::array::c_style |
+                                             pybind11::array::forcecast>::
+            ensure(var_a_np);
+        auto var_a_buf = var_c.request();
+        var_a_ptr = static_cast<const float *>(var_a_buf.ptr);
+        n_var = static_cast<size_t>(var_a_buf.size);
     }
 
+    std::vector<int> shapes;
     if (mu_a_buf.ndim > 1) {
-        std::vector<int> shapes(mu_a_buf.ndim);
+        shapes.resize(mu_a_buf.ndim);
         for (int i = 0; i < mu_a_buf.ndim; i++) {
-            shapes[i] = mu_a_buf.shape[i];
+            shapes[i] = static_cast<int>(mu_a_buf.shape[i]);
         }
-        this->forward(mu_a, var_a, shapes);
     } else {
-        this->forward(mu_a, var_a);
+        int in_sz = this->layers.front()->get_input_size();
+        if (n_mu % static_cast<size_t>(in_sz) != 0) {
+            LOG(LogLevel::ERROR, "Input size mismatch: expected multiple of " +
+                                     std::to_string(in_sz) + ", got " +
+                                     std::to_string(n_mu));
+        }
+        shapes = {static_cast<int>(n_mu / static_cast<size_t>(in_sz)), in_sz};
     }
+    this->forward_ptr(mu_a_ptr, var_a_ptr, n_mu, n_var, shapes,
+                      propagate_movable_variance);
+}
+
+void Sequential::forward_recalibrate_bn(pybind11::array_t<float> mu_a_np,
+                                        pybind11::array_t<float> var_a_np) {
+#ifdef USE_CUDA
+    struct Guard {
+        bool prev;
+        Guard() : prev(conv_recalibration_forward) {
+            conv_recalibration_forward = true;
+        }
+        ~Guard() { conv_recalibration_forward = prev; }
+    } guard;
+#endif
+    this->forward_py(mu_a_np, var_a_np, false);
 }
 
 std::tuple<pybind11::array_t<float>, pybind11::array_t<float>>
@@ -1035,7 +1816,8 @@ Sequential::get_input_states()
 
     // Define the slice input states size
     const size_t end_index = this->layers.front()->get_input_size() *
-                             this->input_z_buffer->block_size;
+                             this->input_z_buffer->block_size *
+                             this->input_z_buffer->seq_len;
 
     // Slice delta_mu and delta_var
     std::vector<float> delta_mu_slice(

@@ -58,6 +58,17 @@ class BatchNorm2dCuda : public BaseLayerCuda {
     get_norm_mean_var() override;
 
     void to(int device_idx) override;
+    bool lowrank_norm = true;
+    void set_lowrank_norm(bool on) override { this->lowrank_norm = on; }
+    bool capfree_fused_supported() const override { return true; }
+    void capfree_backward_2d(DeltaStateCuda &input_delta_states,
+                             DeltaStateCuda &output_delta_states,
+                             bool state_update);
+    void forward_movable_var(BaseHiddenStates &input_states,
+                             BaseHiddenStates &output_states,
+                             BaseTempStates &temp_states,
+                             BaseHiddenStates &nu_in,
+                             BaseHiddenStates &nu_out) override;
 
    protected:
     void allocate_running_mean_var();

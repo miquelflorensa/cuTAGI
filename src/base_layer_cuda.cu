@@ -1,4 +1,6 @@
 #include "../include/base_layer_cuda.cuh"
+#include "../include/capfree.h"
+#include <cmath>
 #include "../include/config.h"
 #include "../include/cuda_error_checking.cuh"
 
@@ -184,6 +186,14 @@ BaseLayerCuda::~BaseLayerCuda()
     cudaFree(d_delta_mu_b);
     cudaFree(d_delta_var_b);
     cudaFree(d_neg_var_count);
+    cudaFree(d_cf_mu_w);
+    cudaFree(d_cf_var_w);
+    cudaFree(d_cf_floor_w);
+    cudaFree(d_cf_mu_b);
+    cudaFree(d_cf_var_b);
+    cudaFree(d_cf_floor_b);
+    cudaFree(d_cf_v0_w);
+    cudaFree(d_cf_v0_b);
 }
 
 void BaseLayerCuda::raw_update_weights()
@@ -466,17 +476,11 @@ void BaseLayerCuda::save(std::ofstream &file)
     file.write(reinterpret_cast<char *>(&name_length), sizeof(name_length));
     file.write(layer_name.c_str(), name_length);
 
-    for (const auto &m_w : this->mu_w) {
-        file.write(reinterpret_cast<const char *>(&m_w), sizeof(m_w));
-    }
-    for (const auto &v_w : this->var_w) {
-        file.write(reinterpret_cast<const char *>(&v_w), sizeof(v_w));
-    }
-    for (const auto &m_b : this->mu_b) {
-        file.write(reinterpret_cast<const char *>(&m_b), sizeof(m_b));
-    }
-    for (const auto &v_b : this->var_b) {
-        file.write(reinterpret_cast<const char *>(&v_b), sizeof(v_b));
+    for (const auto *v : {&this->mu_w, &this->var_w, &this->mu_b, &this->var_b}) {
+        if (!v->empty()) {
+            file.write(reinterpret_cast<const char *>(v->data()),
+                       v->size() * sizeof(float));
+        }
     }
 }
 
@@ -583,17 +587,19 @@ void BaseLayerCuda::store_states_for_training_cuda(
 /*
  */
 {
-    BackwardStateCuda *cu_bwd_states =
-        dynamic_cast<BackwardStateCuda *>(this->bwd_states.get());
     int batch_size = input_states.block_size;
     int seq_len = input_states.seq_len;
-    int act_size = input_states.actual_size * batch_size * seq_len;
-    if (cu_bwd_states->size != act_size) {
-        cu_bwd_states->size = act_size;
-        cu_bwd_states->set_device_idx(input_states.device_idx);
-        cu_bwd_states->allocate_memory();
+    if (!conv_recalibration_forward) {
+        BackwardStateCuda *cu_bwd_states =
+            dynamic_cast<BackwardStateCuda *>(this->bwd_states.get());
+        int act_size = input_states.actual_size * batch_size * seq_len;
+        if (cu_bwd_states->size != act_size) {
+            cu_bwd_states->size = act_size;
+            cu_bwd_states->set_device_idx(input_states.device_idx);
+            cu_bwd_states->allocate_memory();
+        }
+        cu_bwd_states->copy_from(input_states, act_size);
     }
-    cu_bwd_states->copy_from(input_states, act_size);
 
     constexpr unsigned int THREADS = 256;
     int out_size = output_states.actual_size * batch_size * seq_len;
@@ -612,4 +618,330 @@ void BaseLayerCuda::copy_params_from(const BaseLayer &source) {
     this->var_b = source.var_b;
 
     this->params_to_device();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Cap-free CUDA kernels & BaseLayerCuda methods
+////////////////////////////////////////////////////////////////////////////////
+thread_local bool conv_recalibration_forward = false;
+
+__global__ void capfree_add_cuda(float const *x, int size, float *y) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col < size) y[col] += x[col];
+}
+
+__global__ void capfree_add_jcb_cuda(float const *x, float const *jcb,
+                                     int power, int size, float *y) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col < size) {
+        float j = jcb[col];
+        float scale = (power == 2) ? (j * j) : j;
+        y[col] += scale * x[col];
+    }
+}
+
+__global__ void capfree_pointwise_movable_var_cuda(float const *jcb,
+                                                   float const *nu_in,
+                                                   int size, float *nu_out) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col < size) {
+        float j = jcb[col];
+        nu_out[col] = j * j * nu_in[col];
+    }
+}
+
+__global__ void capfree_energy_cuda(float const *delta_mu, float const *var,
+                                    size_t size, double *energy) {
+    __shared__ double smem[256];
+    int tid = threadIdx.x;
+    size_t col = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
+    double v = 0.0;
+    if (col < size) {
+        double d = delta_mu[col];
+        v = d * d / var[col];
+    }
+    smem[tid] = v;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) smem[tid] += smem[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0) atomicAdd(energy, smem[0]);
+}
+
+__global__ void cfx_sumsq_cuda(float const *x, size_t n, double *out) {
+    __shared__ double smem[256];
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    double v = (i < n) ? static_cast<double>(x[i]) * x[i] : 0.0;
+    smem[threadIdx.x] = v;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) smem[threadIdx.x] += smem[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) atomicAdd(out, smem[0]);
+}
+
+__global__ void cfx_scale_cuda(float *mu, float *var, size_t n, float c,
+                               int scale_var) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        mu[i] *= c;
+        if (scale_var) var[i] *= c * c;
+    }
+}
+
+__global__ void capfree_apply_cuda(
+    float alpha, float var_scale, float const *delta_mu, float const *delta_var,
+    float const *delta_floor, size_t size, float *mu, float *var,
+    int *negative_var_count, float decay, float *v0,
+    float prec_forget, float prec_temp) {
+    size_t col = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col >= size) return;
+    float var_prior = var[col];
+    if (v0 != nullptr && v0[col] <= 0.0f) v0[col] = var_prior;
+    float fl = var_prior * var_prior / (var_prior - delta_floor[col]);
+    if (!isfinite(fl)) fl = 0.0f;
+    float var_post = fmaxf(var_prior + var_scale * delta_var[col], fl);
+    float step = alpha * delta_mu[col];
+    if (!isfinite(step)) step = 0.0f;
+    mu[col] = (mu[col] + step) * (1.0f - decay);
+    if (var_post > 0.0f && isfinite(var_post)) {
+        if (v0 != nullptr && (prec_forget > 0.0f || prec_temp != 1.0f)) {
+            float lam_prior = 1.0f / var_prior;
+            float lam_0 = 1.0f / v0[col];
+            float dlam = fmaxf(1.0f / var_post - lam_prior, 0.0f);
+            float lam_new = (1.0f - prec_forget) * lam_prior +
+                            prec_forget * lam_0 + prec_temp * dlam;
+            if (lam_new > 0.0f && isfinite(lam_new)) var_post = 1.0f / lam_new;
+        }
+        var[col] = var_post;
+    } else if (negative_var_count != nullptr) {
+        atomicAdd(negative_var_count, 1);
+    }
+}
+
+namespace {
+double *cf_energy_dev = nullptr;
+double *cf_energy_vec_dev = nullptr;
+size_t cf_energy_vec_cap = 0;
+
+struct CfExtras {
+    float wd = 0.0f;
+    float wd_bn = 0.0f;
+    float bn_mult = 1.0f;
+    float prec_forget = 0.0f;
+    float prec_temp = 1.0f;
+    float prec_forget_head = -1.0f;
+    float prec_temp_head = -1.0f;
+} g_cfx;
+}  // namespace
+
+void capfree_cuda_set_extras(float wd, float wd_bn, float bn_mult,
+                             float prec_forget, float prec_temp,
+                             float prec_forget_head, float prec_temp_head) {
+    g_cfx = {wd, wd_bn, bn_mult, prec_forget, prec_temp, prec_forget_head,
+             prec_temp_head};
+}
+
+void capfree_cuda_energy_reset() {
+    if (cf_energy_dev == nullptr) cudaMalloc(&cf_energy_dev, sizeof(double));
+    cudaMemsetAsync(cf_energy_dev, 0, sizeof(double));
+}
+
+double capfree_cuda_energy_total() {
+    if (cf_energy_dev == nullptr) return 0.0;
+    double q = 0.0;
+    cudaMemcpy(&q, cf_energy_dev, sizeof(double), cudaMemcpyDeviceToHost);
+    return q;
+}
+
+double *capfree_cuda_energy_vec_reset(size_t n) {
+    if (n > cf_energy_vec_cap) {
+        cudaFree(cf_energy_vec_dev);
+        cudaMalloc(&cf_energy_vec_dev, n * sizeof(double));
+        cf_energy_vec_cap = n;
+    }
+    cudaMemsetAsync(cf_energy_vec_dev, 0, n * sizeof(double));
+    return cf_energy_vec_dev;
+}
+
+void capfree_cuda_energy_vec_read(double *d_vec, std::vector<double> &out) {
+    if (out.empty()) return;
+    cudaMemcpy(out.data(), d_vec, out.size() * sizeof(double),
+               cudaMemcpyDeviceToHost);
+}
+
+void BaseLayerCuda::capfree_allocate_buffers() {
+    cudaSetDevice(this->device_idx);
+    if (this->num_weights > 0 && this->d_cf_mu_w == nullptr) {
+        size_t bytes = this->num_weights * sizeof(float);
+        cudaMalloc(&this->d_cf_mu_w, bytes);
+        cudaMalloc(&this->d_cf_var_w, bytes);
+        cudaMalloc(&this->d_cf_floor_w, bytes);
+    }
+    if (this->bias && this->num_biases > 0 && this->d_cf_mu_b == nullptr) {
+        size_t bytes = this->num_biases * sizeof(float);
+        cudaMalloc(&this->d_cf_mu_b, bytes);
+        cudaMalloc(&this->d_cf_var_b, bytes);
+        cudaMalloc(&this->d_cf_floor_b, bytes);
+    }
+}
+
+void BaseLayerCuda::capfree_begin_fused() { this->capfree_allocate_buffers(); }
+
+void BaseLayerCuda::capfree_hold_fused() {
+    this->capfree_allocate_buffers();
+    if (this->num_weights > 0) {
+        size_t bytes = this->num_weights * sizeof(float);
+        cudaMemcpyAsync(this->d_cf_mu_w, this->d_delta_mu_w, bytes,
+                        cudaMemcpyDeviceToDevice);
+        cudaMemcpyAsync(this->d_cf_var_w, this->d_delta_var_w, bytes,
+                        cudaMemcpyDeviceToDevice);
+    }
+    if (this->bias && this->num_biases > 0) {
+        size_t bytes = this->num_biases * sizeof(float);
+        cudaMemcpyAsync(this->d_cf_mu_b, this->d_delta_mu_b, bytes,
+                        cudaMemcpyDeviceToDevice);
+        cudaMemcpyAsync(this->d_cf_var_b, this->d_delta_var_b, bytes,
+                        cudaMemcpyDeviceToDevice);
+    }
+}
+
+void BaseLayerCuda::capfree_hold_deltas() { this->capfree_hold_fused(); }
+
+void BaseLayerCuda::capfree_store_floor() {
+    this->capfree_allocate_buffers();
+    if (this->num_weights > 0) {
+        cudaMemcpyAsync(this->d_cf_floor_w, this->d_delta_var_w,
+                        this->num_weights * sizeof(float),
+                        cudaMemcpyDeviceToDevice);
+    }
+    if (this->bias && this->num_biases > 0) {
+        cudaMemcpyAsync(this->d_cf_floor_b, this->d_delta_var_b,
+                        this->num_biases * sizeof(float),
+                        cudaMemcpyDeviceToDevice);
+    }
+}
+
+float BaseLayerCuda::capfree_energy() {
+    this->capfree_energy_into(cf_energy_dev);
+    return 0.0f;
+}
+
+void BaseLayerCuda::capfree_energy_into(double *d_slot) {
+    if (d_slot == nullptr) return;
+    constexpr unsigned int T = 256;
+    if (this->num_weights > 0) {
+        unsigned int b = static_cast<unsigned int>((this->num_weights + T - 1) / T);
+        capfree_energy_cuda<<<b, T>>>(this->d_cf_mu_w, this->d_var_w,
+                                      this->num_weights, d_slot);
+    }
+    if (this->bias && this->num_biases > 0) {
+        unsigned int b = static_cast<unsigned int>((this->num_biases + T - 1) / T);
+        capfree_energy_cuda<<<b, T>>>(this->d_cf_mu_b, this->d_var_b,
+                                      this->num_biases, d_slot);
+    }
+}
+
+void BaseLayerCuda::capfree_apply(float alpha, float var_scale) {
+    constexpr unsigned int T = 256;
+    LayerType lt = this->get_layer_type();
+    bool is_norm = (lt == LayerType::Norm);
+    bool is_head = (lt == LayerType::Linear);
+
+    float a_eff = is_norm ? (alpha * g_cfx.bn_mult) : alpha;
+    float decay_w = is_norm ? g_cfx.wd_bn : g_cfx.wd;
+    float pf = (is_head && g_cfx.prec_forget_head >= 0.0f)
+                   ? g_cfx.prec_forget_head
+                   : g_cfx.prec_forget;
+    float pt = (is_head && g_cfx.prec_temp_head >= 0.0f)
+                   ? g_cfx.prec_temp_head
+                   : g_cfx.prec_temp;
+
+    bool need_v0 = (pf > 0.0f || pt != 1.0f);
+    if (need_v0) {
+        if (this->num_weights > 0 && this->d_cf_v0_w == nullptr) {
+            cudaMalloc(&this->d_cf_v0_w, this->num_weights * sizeof(float));
+            cudaMemsetAsync(this->d_cf_v0_w, 0, this->num_weights * sizeof(float));
+        }
+        if (this->bias && this->num_biases > 0 && this->d_cf_v0_b == nullptr) {
+            cudaMalloc(&this->d_cf_v0_b, this->num_biases * sizeof(float));
+            cudaMemsetAsync(this->d_cf_v0_b, 0, this->num_biases * sizeof(float));
+        }
+    }
+
+    if (this->num_weights > 0) {
+        unsigned int b = static_cast<unsigned int>((this->num_weights + T - 1) / T);
+        capfree_apply_cuda<<<b, T>>>(
+            a_eff, var_scale, this->d_cf_mu_w, this->d_cf_var_w,
+            this->d_cf_floor_w, this->num_weights, this->d_mu_w, this->d_var_w,
+            this->d_neg_var_count, decay_w, this->d_cf_v0_w, pf, pt);
+    }
+    if (this->bias && this->num_biases > 0) {
+        unsigned int b = static_cast<unsigned int>((this->num_biases + T - 1) / T);
+        capfree_apply_cuda<<<b, T>>>(
+            a_eff, var_scale, this->d_cf_mu_b, this->d_cf_var_b,
+            this->d_cf_floor_b, this->num_biases, this->d_mu_b, this->d_var_b,
+            this->d_neg_var_count, 0.0f, this->d_cf_v0_b, pf, pt);
+    }
+}
+
+void BaseLayerCuda::capfree_norm_project(int mode, std::vector<float> &norms) {
+    if (this->get_layer_type() != LayerType::Conv2d || this->num_weights == 0) {
+        return;
+    }
+    constexpr unsigned int T = 256;
+    if (cf_energy_dev == nullptr) cudaMalloc(&cf_energy_dev, sizeof(double));
+    cudaMemsetAsync(cf_energy_dev, 0, sizeof(double));
+    unsigned int b = static_cast<unsigned int>((this->num_weights + T - 1) / T);
+    cfx_sumsq_cuda<<<b, T>>>(this->d_mu_w, this->num_weights, cf_energy_dev);
+    double s2 = 0.0;
+    cudaMemcpy(&s2, cf_energy_dev, sizeof(double), cudaMemcpyDeviceToHost);
+    float nrm = static_cast<float>(std::sqrt(s2));
+    norms.push_back(nrm);
+    if (mode == 0 || this->cf_norm0 <= 0.0f) {
+        this->cf_norm0 = nrm;
+        return;
+    }
+    if (nrm > 0.0f && (mode == 1 || mode == 2)) {
+        float c = this->cf_norm0 / nrm;
+        cfx_scale_cuda<<<b, T>>>(this->d_mu_w, this->d_var_w,
+                                 this->num_weights, c, mode == 2 ? 1 : 0);
+    }
+}
+
+void BaseLayerCuda::forward_movable_var(BaseHiddenStates &input_states,
+                                        BaseHiddenStates &output_states,
+                                        BaseTempStates &temp_states,
+                                        BaseHiddenStates &nu_in,
+                                        BaseHiddenStates &nu_out) {
+    if (capfree_is_pointwise_activation(*this)) {
+        auto *cu_out = dynamic_cast<HiddenStateCuda *>(&output_states);
+        auto *cu_nu_in = dynamic_cast<HiddenStateCuda *>(&nu_in);
+        auto *cu_nu_out = dynamic_cast<HiddenStateCuda *>(&nu_out);
+        int n = static_cast<int>(output_states.actual_size *
+                                 output_states.block_size *
+                                 output_states.seq_len);
+        constexpr unsigned int T = 256;
+        unsigned int blocks = static_cast<unsigned int>((n + T - 1) / T);
+        capfree_pointwise_movable_var_cuda<<<blocks, T>>>(
+            cu_out->d_jcb, cu_nu_in->d_var_a, n, cu_nu_out->d_var_a);
+        return;
+    }
+    BaseLayer::forward_movable_var(input_states, output_states, temp_states,
+                                   nu_in, nu_out);
+}
+
+void BaseLayerCuda::capfree_movable_var_by_forward(
+    BaseHiddenStates &input_states, BaseTempStates &temp_states,
+    BaseHiddenStates &nu_in, BaseHiddenStates &nu_out, bool /*linear_in_input*/) {
+    auto *cu_in = dynamic_cast<HiddenStateCuda *>(&input_states);
+    auto *cu_nu_in = dynamic_cast<HiddenStateCuda *>(&nu_in);
+    bool was_training = this->training;
+    this->training = false;
+    std::swap(cu_in->d_var_a, cu_nu_in->d_var_a);
+    this->forward(input_states, nu_out, temp_states);
+    std::swap(cu_in->d_var_a, cu_nu_in->d_var_a);
+    this->training = was_training;
 }

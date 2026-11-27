@@ -51,6 +51,24 @@ class Sequential {
     int device_idx = 0;
     std::vector<std::shared_ptr<BaseLayer>> layers;
 
+    // Cap-Free TAGI settings (Pillar 2 & Pillar 3)
+    std::string batch_update = "capped";        // "capped", "capfree", "capfree_var"
+    std::string capfree_obs_mode = "gaussian";  // "gaussian", "rank1", "categorical"
+    std::unordered_map<std::string, float> capfree_stats;
+    float capfree_step_scale = 1.0f;
+    float capfree_wd = 0.0f;
+    float capfree_wd_bn = 0.0f;
+    float capfree_bn_mult = 1.0f;
+    float capfree_prec_forget = 0.0f;
+    float capfree_prec_temp = 1.0f;
+    float capfree_prec_forget_head = -1.0f;
+    float capfree_prec_temp_head = -1.0f;
+    int capfree_layer_alpha_mode = 0;  // 0: off, 1: Conv2d only, 2: all weighted leaves
+    float capfree_layer_alpha_p = 0.5f;
+    float capfree_layer_alpha_clip = 5.0f;
+    std::shared_ptr<BaseHiddenStates> nu_in_buffer;
+    std::shared_ptr<BaseHiddenStates> nu_out_buffer;
+
     // Variadic template allows for arbitrary number of layers
     template <typename... Layers>
     Sequential(Layers&&... layers) {
@@ -100,11 +118,17 @@ class Sequential {
     std::string get_device();
 
     void forward(const std::vector<float>& mu_a,
-                 const std::vector<float>& var_a = std::vector<float>());
+                 const std::vector<float>& var_a = std::vector<float>(),
+                 bool propagate_movable_variance = true);
 
     void forward(const std::vector<float>& mu_a,
                  const std::vector<float>& var_a,
-                 const std::vector<int>& shapes);
+                 const std::vector<int>& shapes,
+                 bool propagate_movable_variance = true);
+
+    void forward_ptr(const float* mu_a, const float* var_a, size_t n_mu,
+                     size_t n_var, const std::vector<int>& shapes,
+                     bool propagate_movable_variance = true);
 
     void forward(BaseHiddenStates& input_states);
 
@@ -121,6 +145,24 @@ class Sequential {
     void set_var_decay(float tau, float min_gain = 0.0f);
 
     void set_tf32(bool on);
+
+    void set_lowrank_norm(bool on);
+
+    void set_batch_update(const std::string& rule);
+
+    void set_capfree_obs_mode(const std::string& mode);
+
+    void capfree_update(const std::vector<float>& mu_obs,
+                        const std::vector<float>& var_obs,
+                        const std::vector<int>& selected_idx = {});
+
+    void capfree_update_categorical(const std::vector<int>& labels,
+                                    float tau = 1.0f);
+
+    std::tuple<float, float, float> categorical_metrics(
+        const std::vector<int>& labels);
+
+    std::vector<float> capfree_norm_project(int mode);
 
     void reset_lstm_states();
 
@@ -150,6 +192,11 @@ class Sequential {
 
     // Python Wrapper
     void forward_py(
+        pybind11::array_t<float> mu_a_np,
+        pybind11::array_t<float> var_a_np = pybind11::array_t<float>(),
+        bool propagate_movable_variance = true);
+
+    void forward_recalibrate_bn(
         pybind11::array_t<float> mu_a_np,
         pybind11::array_t<float> var_a_np = pybind11::array_t<float>());
 
@@ -190,4 +237,16 @@ class Sequential {
 
    private:
     void compute_input_output_size();
+    bool capfree_enabled() const;
+    bool capfree_use_fused() const;
+    void capfree_prepare_nu(size_t n_in, int batch_size, int seq_len);
+    void capfree_set_output_delta(const std::vector<float>& delta_mu,
+                                  const std::vector<float>& delta_var);
+    void capfree_set_output_channels(const std::vector<float>& delta_mu,
+                                     const std::vector<float>& delta_var,
+                                     int n_mu, int n_var);
+    void capfree_finish_step(double numer, double denom_noise,
+                             double r_dot_u_val, double noise_val,
+                             double cat_h_eff, double cat_nuh_min,
+                             bool is_cat_ep);
 };

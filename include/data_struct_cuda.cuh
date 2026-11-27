@@ -19,6 +19,9 @@ class HiddenStateCuda : public BaseHiddenStates {
     void set_input_x(const std::vector<float> &mu_x,
                      const std::vector<float> &var_x, const size_t block_size,
                      const size_t seq_len = 1) override;
+    void set_input_x_ptr(const float *mu_x, const float *var_x,
+                         size_t data_size, size_t block_size,
+                         size_t seq_len = 1);
 
     std::string get_name() const override { return "HiddenStateCuda"; };
     void allocate_memory();
@@ -70,6 +73,15 @@ class DeltaStateCuda : public BaseDeltaStates {
    public:
     float *d_delta_mu = nullptr;
     float *d_delta_var = nullptr;
+
+    // Cap-free fused backward: extra delta channels carried through one pass.
+    int cf_n_mu = 1, cf_n_var = 1;
+    std::vector<float *> cf_mu_x, cf_var_x;
+    void cf_set_channels(int n_mu, int n_var);
+    void cf_release();
+    bool cf_multichannel() const { return cf_n_mu > 1 || cf_n_var > 1; }
+    float *cf_mu(int c) { return c == 0 ? d_delta_mu : cf_mu_x[c - 1]; }
+    float *cf_var(int c) { return c == 0 ? d_delta_var : cf_var_x[c - 1]; }
 
     DeltaStateCuda(size_t size, size_t block_size, int device_idx = 0);
     DeltaStateCuda();

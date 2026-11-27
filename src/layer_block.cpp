@@ -1,3 +1,4 @@
+#include "../include/capfree.h"
 #include "../include/layer_block.h"
 
 #include "../include/custom_logger.h"
@@ -166,18 +167,24 @@ void LayerBlock::forward(BaseHiddenStates &input_states,
     int seq_len = input_states.seq_len;
     int num_layers = this->layers.size();
 
+    BaseHiddenStates *nu_in = this->cf_nu_in;
+    BaseHiddenStates *nu_out = this->cf_nu_out;
+    BaseHiddenStates *nu_block_in = nu_in, *nu_block_out = nu_out;
+
     for (int i = 0; i < num_layers; ++i) {
         auto *current_layer = this->layers[i].get();
 
-        current_layer->forward(*casted_input_states, *casted_output_states,
-                               temp_states);
+        capfree_forward_layer(*current_layer, *casted_input_states,
+                              *casted_output_states, temp_states, nu_in,
+                              nu_out);
 
         std::swap(casted_input_states, casted_output_states);
+        std::swap(nu_in, nu_out);
     }
 
-    // Ensure output states contains the output of the last layer in the block
     if (num_layers % 2 == 0) {
         output_states.swap(input_states);
+        if (nu_block_in != nullptr) nu_block_out->swap(*nu_block_in);
     }
 
     output_states.width = this->out_width;
@@ -351,4 +358,59 @@ LayerBlock::get_norm_mean_var() {
         }
     }
     return std::make_tuple(mu_ras, var_ras, mu_norms, var_norms);
+}
+
+void LayerBlock::set_tf32(bool on) {
+    for (auto &layer : this->layers) layer->set_tf32(on);
+}
+void LayerBlock::set_lowrank_norm(bool on) {
+    for (auto &layer : this->layers) layer->set_lowrank_norm(on);
+}
+bool LayerBlock::capfree_fused_supported() const {
+    for (const auto &layer : this->layers) {
+        if (!layer->capfree_fused_supported()) return false;
+    }
+    return true;
+}
+void LayerBlock::capfree_begin_fused() {
+    for (auto &layer : this->layers) {
+        if (layer->param_update) layer->capfree_begin_fused();
+    }
+}
+void LayerBlock::capfree_hold_fused() {
+    for (auto &layer : this->layers) {
+        if (layer->param_update) layer->capfree_hold_fused();
+    }
+}
+void LayerBlock::capfree_hold_deltas() {
+    for (auto &layer : this->layers) {
+        if (layer->param_update) layer->capfree_hold_deltas();
+    }
+}
+void LayerBlock::capfree_store_floor() {
+    for (auto &layer : this->layers) {
+        if (layer->param_update) layer->capfree_store_floor();
+    }
+}
+float LayerBlock::capfree_energy() {
+    float q = 0.0f;
+    for (auto &layer : this->layers) {
+        if (layer->param_update) q += layer->capfree_energy();
+    }
+    return q;
+}
+void LayerBlock::capfree_collect_leaves(std::vector<BaseLayer *> &out) {
+    for (auto &layer : this->layers) {
+        if (layer->param_update) layer->capfree_collect_leaves(out);
+    }
+}
+void LayerBlock::capfree_apply(float alpha, float var_scale) {
+    for (auto &layer : this->layers) {
+        if (layer->param_update) layer->capfree_apply(alpha, var_scale);
+    }
+}
+void LayerBlock::capfree_norm_project(int mode, std::vector<float> &norms) {
+    for (auto &layer : this->layers) {
+        if (layer->param_update) layer->capfree_norm_project(mode, norms);
+    }
 }

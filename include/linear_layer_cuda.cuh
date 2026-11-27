@@ -85,6 +85,12 @@ void linear_forward_cuda(HiddenStateCuda *&cu_input_states,
                          size_t input_size, size_t output_size, int batch_size,
                          bool bias, LinearGemm &gemm);
 
+void linear_movable_var_cuda(const float *mu_a, const float *nu_in,
+                             const float *mu_w, const float *var_w,
+                             const float *var_b, int input_size,
+                             int output_size, int batch_size, bool bias,
+                             float *nu_out);
+
 void linear_state_backward_cuda(DeltaStateCuda *&cu_input_delta_states,
                                 DeltaStateCuda *&cu_output_delta_states,
                                 BackwardStateCuda *&cu_next_bwd_states,
@@ -142,6 +148,12 @@ class LinearCuda : public BaseLayerCuda {
                             int n_obs) override;
 
     void set_tf32(bool on) override;
+    bool capfree_fused_supported() const override { return true; }
+    void forward_movable_var(BaseHiddenStates &input_states,
+                             BaseHiddenStates &output_states,
+                             BaseTempStates &temp_states,
+                             BaseHiddenStates &nu_in,
+                             BaseHiddenStates &nu_out) override;
 
     void update_weights() override;
 

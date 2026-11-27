@@ -26,7 +26,7 @@ class BaseHiddenStates {
 
     BaseHiddenStates(size_t n, size_t m, int device_idx = 0);
     BaseHiddenStates();
-    ~BaseHiddenStates() = default;
+    virtual ~BaseHiddenStates() = default;
 
     virtual void set_input_x(const std::vector<float> &mu_x,
                              const std::vector<float> &var_x,
@@ -133,7 +133,7 @@ class BaseDeltaStates {
 
     BaseDeltaStates(size_t n, size_t m, int device_idx = 0);
     BaseDeltaStates();
-    ~BaseDeltaStates() = default;
+    virtual ~BaseDeltaStates() = default;
     virtual std::string get_name() const { return "BaseDeltaStates"; };
     virtual void reset_zeros();
     virtual void copy_from(const BaseDeltaStates &source, int num_data = -1);
@@ -187,7 +187,7 @@ class BaseBackwardStates {
     int device_idx = 0;
     BaseBackwardStates(int num);
     BaseBackwardStates();
-    ~BaseBackwardStates() = default;
+    virtual ~BaseBackwardStates() = default;
     virtual std::string get_name() const { return "BaseBackwardStates"; };
     virtual void set_size(size_t size);
 };
@@ -202,7 +202,7 @@ class BaseObservation {
     int device_idx = 0;
     BaseObservation(size_t n, size_t m, size_t k, int device_idx = 0);
     BaseObservation();
-    ~BaseObservation() = default;
+    virtual ~BaseObservation() = default;
 
     virtual std::string get_name() const { return "BaseObservation"; };
 
@@ -225,7 +225,7 @@ class BaseLSTMStates {
 
     BaseLSTMStates(size_t num_states, size_t num_inputs, int device_idx = 0);
     BaseLSTMStates();
-    ~BaseLSTMStates() = default;
+    virtual ~BaseLSTMStates() = default;
     virtual void set_num_states(size_t num_states, size_t num_inputs,
                                 int device_idx_ = 0);
     virtual std::string get_name() const { return "BaseLSTMStates"; };

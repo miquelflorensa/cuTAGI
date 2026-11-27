@@ -12,9 +12,11 @@ class Conv2dCuda : public BaseLayerCuda {
     int stride = 1;
     int padding_type = 1;
 
-    int *d_idx_mwa_2;
-    int *d_idx_cov_zwa_1;
-    int *d_idx_var_z_ud;
+    int *d_idx_mwa_2 = nullptr;
+    int *d_idx_cov_zwa_1 = nullptr;
+    int *d_idx_var_z_ud = nullptr;
+    bool use_tf32 = false;
+    bool cf_nu_done = false;
     std::vector<int> idx_mwa_2;
     std::vector<int> idx_cov_zwa_1;
     std::vector<int> idx_var_z_ud;
@@ -63,6 +65,13 @@ class Conv2dCuda : public BaseLayerCuda {
     void preinit_layer() override;
 
     void to(int device_idx_) override;
+    void set_tf32(bool on) override { this->use_tf32 = on; }
+    bool capfree_fused_supported() const override { return true; }
+    void forward_movable_var(BaseHiddenStates &input_states,
+                             BaseHiddenStates &output_states,
+                             BaseTempStates &temp_states,
+                             BaseHiddenStates &nu_in,
+                             BaseHiddenStates &nu_out) override;
 
    protected:
     void allocate_conv_index();

@@ -1,4 +1,5 @@
 #include "../include/batchnorm_layer_cuda.cuh"
+#include "../include/capfree.h"
 #include "../include/param_init.h"
 
 // Sum reduction kernels
@@ -513,8 +514,8 @@ __global__ void batchnorm2d_fwd_mean_var_cuda(
 layer is a convolutional layer.
 */
 {
-    int row = blockIdx.y * blockDim.y + threadIdx.y;
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    int row = blockIdx.x;
+    int col = blockIdx.y * blockDim.x + threadIdx.x;
     int k = wihi;
     if (col < k && row < m)  // k = wihi, m = fi*B
     {
@@ -703,6 +704,7 @@ BatchNorm2dCuda::BatchNorm2dCuda(int num_features, float eps, float momentum,
 {
     this->bias = bias;
     this->device_idx = device_idx;
+    this->lowrank_norm = cutagi_lowrank_norm_enabled();
     this->init_weight_bias();
     this->allocate_running_mean_var();
     if (this->training) {
@@ -954,11 +956,11 @@ void BatchNorm2dCuda::forward(BaseHiddenStates &input_states,
         }
 
         int fi_batch = this->in_channels * effective_batch;
-        unsigned int grid_row = (fi_batch + num_threads - 1) / num_threads;
-        unsigned int grid_col = (wihi + num_threads - 1) / num_threads;
-        dim3 grid_size(grid_col, grid_row);
+        constexpr unsigned int BN_T = 256;
+        dim3 grid_size(fi_batch, (wihi + BN_T - 1) / BN_T);
+        dim3 block_1d(BN_T, 1);
 
-        batchnorm2d_fwd_mean_var_cuda<<<grid_size, block_dim>>>(
+        batchnorm2d_fwd_mean_var_cuda<<<grid_size, block_1d>>>(
             this->d_mu_w, this->d_var_w, this->d_mu_b, this->d_var_b,
             cu_input_states->d_mu_a, cu_input_states->d_var_a, d_mu_target,
             d_var_target, this->bias, this->epsilon, wihi, this->in_channels,
@@ -972,125 +974,398 @@ void BatchNorm2dCuda::forward(BaseHiddenStates &input_states,
     }
 }
 
+namespace {
+constexpr int CF_BN_MAX_CH = 2;
+constexpr int CF_BN_PARTS = 32;
+
+struct CfBnChannels {
+    const float *mu_out[CF_BN_MAX_CH];
+    const float *var_out[CF_BN_MAX_CH];
+    float *mu_in[CF_BN_MAX_CH];
+    float *var_in[CF_BN_MAX_CH];
+    int n_mu, n_var;
+};
+
+struct CfBnParamOut {
+    float *mu_w[CF_BN_MAX_CH];
+    float *var_w[CF_BN_MAX_CH];
+    float *mu_b[CF_BN_MAX_CH];
+    float *var_b[CF_BN_MAX_CH];
+};
+
+// Fast 2D-grid BN2d state backward: grid.y = b * fi + f, grid.x covers wihi (ZERO 64-bit div!)
+__global__ void cf_bn2d_state_cuda(CfBnChannels ch, const float *__restrict__ mu_w,
+                                   const float *__restrict__ jcb,
+                                   const float *__restrict__ var_hat,
+                                   const float *__restrict__ mu_a,
+                                   const float *__restrict__ mu_hat,
+                                   const float *__restrict__ rank2_stats,
+                                   float epsilon, int wihi, int fi) {
+    int row = blockIdx.x;  // b * fi + f
+    int pos = static_cast<int>(blockIdx.y) * blockDim.x + threadIdx.x;
+    if (pos >= wihi) return;
+    int f = row % fi;
+    size_t idx = static_cast<size_t>(row) * wihi + pos;
+
+    float inv = 1.0f / (var_hat[f] + epsilon);
+    float t = mu_w[f] * jcb[idx];
+    float a = t * sqrtf(inv);
+    float a2 = t * t * inv;
+
+    if (rank2_stats != nullptr) {
+        float x = mu_a[idx] - mu_hat[f];
+        for (int c = 0; c < ch.n_mu; c++) {
+            float md = rank2_stats[c * fi + f];
+            float mxd = rank2_stats[(CF_BN_MAX_CH + c) * fi + f];
+            ch.mu_in[c][idx] = a * (ch.mu_out[c][idx] - md - x * mxd);
+        }
+    } else {
+        for (int c = 0; c < ch.n_mu; c++) {
+            ch.mu_in[c][idx] = a * ch.mu_out[c][idx];
+        }
+    }
+    for (int c = 0; c < ch.n_var; c++) {
+        ch.var_in[c][idx] = a2 * ch.var_out[c][idx];
+    }
+}
+
+__global__ void cf_bn2d_param_partial_cuda(CfBnChannels ch,
+                                           const float *__restrict__ mu_a,
+                                           const float *__restrict__ mu_hat,
+                                           int wihi, int fi, int batch,
+                                           float *__restrict__ partial) {
+    __shared__ float smem[4 * CF_BN_MAX_CH][32];
+    int f = blockIdx.y;
+    int p = blockIdx.x;
+    size_t n_f = static_cast<size_t>(batch) * wihi;
+    size_t per_part = (n_f + gridDim.x - 1) / gridDim.x;
+    size_t start = p * per_part;
+    size_t end = min(start + per_part, n_f);
+
+    float acc[4 * CF_BN_MAX_CH];
+#pragma unroll
+    for (int i = 0; i < 4 * CF_BN_MAX_CH; i++) acc[i] = 0.0f;
+
+    float m_hat = mu_hat[f];
+    for (size_t e = start + threadIdx.x; e < end; e += blockDim.x) {
+        size_t b = e / wihi;
+        size_t pos = e - b * wihi;
+        size_t idx = (b * fi + f) * wihi + pos;
+        float x = mu_a[idx] - m_hat;
+#pragma unroll
+        for (int c = 0; c < CF_BN_MAX_CH; c++) {
+            if (c < ch.n_mu) {
+                float d = ch.mu_out[c][idx];
+                acc[c] += x * d;
+                acc[CF_BN_MAX_CH + c] += d;
+            }
+            if (c < ch.n_var) {
+                float d = ch.var_out[c][idx];
+                acc[2 * CF_BN_MAX_CH + c] += x * x * d;
+                acc[3 * CF_BN_MAX_CH + c] += d;
+            }
+        }
+    }
+
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    int n_warps = blockDim.x / 32;
+#pragma unroll
+    for (int i = 0; i < 4 * CF_BN_MAX_CH; i++) {
+        float v = acc[i];
+        for (int o = 16; o > 0; o >>= 1)
+            v += __shfl_down_sync(0xffffffff, v, o);
+        if (lane == 0) smem[i][warp] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < 4 * CF_BN_MAX_CH) {
+        float v = 0.0f;
+        for (int w = 0; w < n_warps; w++) v += smem[threadIdx.x][w];
+        partial[(static_cast<size_t>(f) * gridDim.x + p) * 4 * CF_BN_MAX_CH +
+                threadIdx.x] = v;
+    }
+}
+
+__global__ void cf_bn2d_param_final_cuda(
+    CfBnChannels ch, CfBnParamOut out, const float *__restrict__ var_w,
+    const float *__restrict__ var_b, const float *__restrict__ var_hat,
+    float epsilon, int fi, int parts, bool bias, bool do_param_update,
+    size_t m_count, const float *__restrict__ partial,
+    float *__restrict__ rank2_stats) {
+    int f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= fi) return;
+    float inv = 1.0f / (var_hat[f] + epsilon);
+    float inv_sqrt = sqrtf(inv);
+    float s[4 * CF_BN_MAX_CH];
+    for (int i = 0; i < 4 * CF_BN_MAX_CH; i++) s[i] = 0.0f;
+    for (int p = 0; p < parts; p++) {
+        const float *row =
+            partial + (static_cast<size_t>(f) * parts + p) * 4 * CF_BN_MAX_CH;
+        for (int i = 0; i < 4 * CF_BN_MAX_CH; i++) s[i] += row[i];
+    }
+    if (rank2_stats != nullptr && m_count > 0) {
+        float inv_m = 1.0f / static_cast<float>(m_count);
+        for (int c = 0; c < ch.n_mu; c++) {
+            rank2_stats[c * fi + f] = s[CF_BN_MAX_CH + c] * inv_m;
+            rank2_stats[(CF_BN_MAX_CH + c) * fi + f] = s[c] * inv * inv_m;
+        }
+    }
+    if (!do_param_update) return;
+    float vw = var_w[f];
+    if (ch.n_mu > 0 && out.mu_w[0] != nullptr) {
+        out.mu_w[0][f] = vw * s[0] * inv_sqrt;
+        if (bias && out.mu_b[0] != nullptr) out.mu_b[0][f] = var_b[f] * s[CF_BN_MAX_CH];
+    }
+    for (int c = 0; c < ch.n_var; c++) {
+        if (out.var_w[c] != nullptr) {
+            out.var_w[c][f] = vw * vw * s[2 * CF_BN_MAX_CH + c] * inv;
+        }
+        if (bias && out.var_b[c] != nullptr) {
+            float vb = var_b[f];
+            out.var_b[c][f] = vb * vb * s[3 * CF_BN_MAX_CH + c];
+        }
+    }
+}
+
+__global__ void cf_bn2d_movable_var_cuda(
+    const float *__restrict__ mu_w, const float *__restrict__ var_w,
+    const float *__restrict__ var_b, const float *__restrict__ mu_a,
+    const float *__restrict__ nu_a, const float *__restrict__ mu_hat,
+    const float *__restrict__ var_hat, float epsilon, bool bias, int wihi,
+    int fi, float *__restrict__ nu_z) {
+    int row = blockIdx.x;  // b * fi + f
+    int pos = static_cast<int>(blockIdx.y) * blockDim.x + threadIdx.x;
+    if (pos >= wihi) return;
+    int f = row % fi;
+    size_t idx = static_cast<size_t>(row) * wihi + pos;
+    float inv = 1.0f / (var_hat[f] + epsilon);
+    float x = mu_a[idx] - mu_hat[f];
+    float m = mu_w[f];
+    float v = (m * m * nu_a[idx] + var_w[f] * x * x) * inv;
+    nu_z[idx] = bias ? v + var_b[f] : v;
+}
+
+// Exact Rank-2 BatchNorm1d backward (matches forward 1/(B-1) variance denominator)
+__global__ void batchnorm1d_bwd_delta_z_rank2_cuda(
+    const float *__restrict__ mu_w, const float *__restrict__ jcb,
+    const float *__restrict__ mu_a, const float *__restrict__ mu_hat,
+    const float *__restrict__ var_hat, const float *__restrict__ delta_mu_out,
+    const float *__restrict__ delta_var_out, float epsilon, int ni,
+    int batch_size, float *__restrict__ delta_mu,
+    float *__restrict__ delta_var) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= ni) return;
+    double v = static_cast<double>(var_hat[col]) + static_cast<double>(epsilon);
+    double inv_v = 1.0 / v;
+    double inv_sqrt_v = sqrt(inv_v);
+    double mh = static_cast<double>(mu_hat[col]);
+    double mw = static_cast<double>(mu_w[col]);
+
+    double sum_d = 0.0, sum_xd = 0.0;
+    for (int b = 0; b < batch_size; b++) {
+        size_t idx = static_cast<size_t>(b) * ni + col;
+        double d = static_cast<double>(delta_mu_out[idx]);
+        double x = static_cast<double>(mu_a[idx]) - mh;
+        sum_d += d;
+        sum_xd += x * d;
+    }
+    double d_bar = sum_d / static_cast<double>(batch_size);
+    double denom_var = (batch_size > 1) ? static_cast<double>(batch_size - 1) : 1.0;
+    double g_bar = sum_xd / (denom_var * v);
+
+    for (int b = 0; b < batch_size; b++) {
+        size_t idx = static_cast<size_t>(b) * ni + col;
+        double x = static_cast<double>(mu_a[idx]) - mh;
+        double a = mw * static_cast<double>(jcb[idx]) * inv_sqrt_v;
+        delta_mu[idx] = static_cast<float>(
+            a * (static_cast<double>(delta_mu_out[idx]) - d_bar - x * g_bar));
+        delta_var[idx] = static_cast<float>(a * a * delta_var_out[idx]);
+    }
+}
+
+float *cf_bn_partial = nullptr;
+size_t cf_bn_partial_cap = 0;
+float *cf_bn_rank2 = nullptr;
+size_t cf_bn_rank2_cap = 0;
+}  // namespace
+
+void BatchNorm2dCuda::capfree_backward_2d(DeltaStateCuda &input_delta_states,
+                                          DeltaStateCuda &output_delta_states,
+                                          bool state_update) {
+    auto &in = input_delta_states;
+    auto &out = output_delta_states;
+    int n_mu = in.cf_n_mu, n_var = in.cf_n_var;
+    if (n_mu > 2 || n_var > 2) {
+        LOG(LogLevel::ERROR, "BatchNorm2dCuda: too many delta channels.");
+    }
+    if (state_update) out.cf_set_channels(n_mu, n_var);
+
+    auto *bwd = dynamic_cast<BackwardStateCuda *>(this->bwd_states.get());
+    int batch = in.block_size * in.seq_len;
+    int wihi = static_cast<int>(this->in_width * this->in_height);
+    int fi = static_cast<int>(this->in_channels);
+
+    CfBnChannels ch{};
+    ch.n_mu = n_mu;
+    ch.n_var = n_var;
+    for (int c = 0; c < n_mu; c++) {
+        ch.mu_out[c] = in.cf_mu(c);
+        if (state_update) ch.mu_in[c] = out.cf_mu(c);
+    }
+    for (int c = 0; c < n_var; c++) {
+        ch.var_out[c] = in.cf_var(c);
+        if (state_update) ch.var_in[c] = out.cf_var(c);
+    }
+
+    constexpr unsigned int THREADS = 256;
+    bool rank2_on = this->lowrank_norm && state_update && (n_mu > 0);
+    float *rank2_ptr = nullptr;
+    if (rank2_on) {
+        size_t n_r2 = static_cast<size_t>(fi) * 2 * CF_BN_MAX_CH;
+        if (n_r2 > cf_bn_rank2_cap) {
+            cudaFree(cf_bn_rank2);
+            cudaMalloc(&cf_bn_rank2, n_r2 * sizeof(float));
+            cf_bn_rank2_cap = n_r2;
+        }
+        rank2_ptr = cf_bn_rank2;
+    }
+
+    if (this->param_update || rank2_on) {
+        size_t n_partial =
+            static_cast<size_t>(fi) * CF_BN_PARTS * 4 * CF_BN_MAX_CH;
+        if (n_partial > cf_bn_partial_cap) {
+            cudaFree(cf_bn_partial);
+            cudaMalloc(&cf_bn_partial, n_partial * sizeof(float));
+            cf_bn_partial_cap = n_partial;
+        }
+        dim3 grid(CF_BN_PARTS, fi);
+        cf_bn2d_param_partial_cuda<<<grid, THREADS>>>(
+            ch, bwd->d_mu_a, this->d_mu_norm_batch, wihi, fi, batch,
+            cf_bn_partial);
+
+        CfBnParamOut po{};
+        if (this->param_update) {
+            po.mu_w[0] = this->d_delta_mu_w;
+            po.mu_b[0] = this->d_delta_mu_b;
+            for (int c = 0; c < n_var; c++) {
+                po.var_w[c] = (c == 0) ? this->d_delta_var_w : this->d_cf_floor_w;
+                po.var_b[c] = (c == 0) ? this->d_delta_var_b : this->d_cf_floor_b;
+            }
+        }
+        bool has_bias = this->bias && this->num_biases > 0;
+        size_t m_count = static_cast<size_t>(batch) * static_cast<size_t>(wihi);
+        cf_bn2d_param_final_cuda<<<(fi + 63) / 64, 64>>>(
+            ch, po, this->d_var_w, this->d_var_b, this->d_var_norm_batch,
+            this->epsilon, fi, CF_BN_PARTS, has_bias, this->param_update,
+            m_count, cf_bn_partial, rank2_ptr);
+    }
+
+    if (state_update) {
+        dim3 grid_st(batch * fi, (wihi + THREADS - 1) / THREADS);
+        cf_bn2d_state_cuda<<<grid_st, THREADS>>>(
+            ch, this->d_mu_w, bwd->d_jcb, this->d_var_norm_batch,
+            bwd->d_mu_a, this->d_mu_norm_batch, rank2_ptr, this->epsilon,
+            wihi, fi);
+    }
+}
+
 void BatchNorm2dCuda::backward(BaseDeltaStates &input_delta_states,
                                BaseDeltaStates &output_delta_states,
-                               BaseTempStates &temp_states, bool state_udapte)
-/*
- */
-{
-    // New poitner will point to the same memory location when casting
-    BackwardStateCuda *cu_next_bwd_states =
-        dynamic_cast<BackwardStateCuda *>(this->bwd_states.get());
-    DeltaStateCuda *cu_input_delta_states =
-        dynamic_cast<DeltaStateCuda *>(&input_delta_states);
-    DeltaStateCuda *cu_output_delta_states =
-        dynamic_cast<DeltaStateCuda *>(&output_delta_states);
+                               BaseTempStates & /*temp_states*/,
+                               bool state_udapte) {
+    auto *cu_in = dynamic_cast<DeltaStateCuda *>(&input_delta_states);
+    auto *cu_out = dynamic_cast<DeltaStateCuda *>(&output_delta_states);
+    auto *cu_bwd = dynamic_cast<BackwardStateCuda *>(this->bwd_states.get());
 
-    int batch_size = cu_input_delta_states->block_size;
-    int seq_len = cu_input_delta_states->seq_len;
+    int batch_size = cu_in->block_size;
+    int seq_len = cu_in->seq_len;
     int effective_batch = batch_size * seq_len;
+
+    if (this->num_features == this->in_channels) {
+        this->capfree_backward_2d(*cu_in, *cu_out, state_udapte);
+        cu_out->seq_len = seq_len;
+        return;
+    }
+
+    // 1D BatchNorm path (num_features != in_channels)
+    int n_mu = cu_in->cf_n_mu, n_var = cu_in->cf_n_var;
+    if (state_udapte) cu_out->cf_set_channels(n_mu, n_var);
+    int n_passes = std::max(n_mu, n_var);
     int num_threads = this->num_cuda_threads;
     dim3 block_dim(num_threads, num_threads);
 
-    if (param_update) {
-        TempStateCuda *cu_temp_states =
-            dynamic_cast<TempStateCuda *>(&temp_states);
-
-        if (this->in_channels == 0) {
-            unsigned int grid_size_p =
-                (this->input_size + num_threads - 1) / num_threads;
-
-            batchnorm_bwd_delta_w_cuda<<<grid_size_p, num_threads>>>(
-                this->d_var_w, cu_next_bwd_states->d_mu_a,
-                this->d_mu_norm_batch, this->d_var_norm_batch,
-                cu_input_delta_states->d_delta_mu,
-                cu_input_delta_states->d_delta_var, this->epsilon,
-                this->input_size, effective_batch, this->d_delta_mu_w,
-                this->d_delta_var_w);
-
-            if (this->bias) {
-                batchnorm_bwd_delta_b_cuda<<<grid_size_p, num_threads>>>(
-                    this->d_var_b, cu_input_delta_states->d_delta_mu,
-                    cu_input_delta_states->d_delta_var, this->epsilon,
-                    this->input_size, effective_batch, this->d_delta_mu_b,
-                    this->d_delta_var_b);
+    for (int c = n_passes - 1; c >= 0; c--) {
+        const float *in_mu = (c < n_mu) ? cu_in->cf_mu(c) : cu_in->d_delta_mu;
+        const float *in_var = (c < n_var) ? cu_in->cf_var(c) : cu_in->d_delta_var;
+        if (state_udapte) {
+            float *out_mu = (c < n_mu) ? cu_out->cf_mu(c) : cu_out->d_delta_mu;
+            float *out_var = (c < n_var) ? cu_out->cf_var(c) : cu_out->d_delta_var;
+            if (this->lowrank_norm) {
+                constexpr unsigned int T = 256;
+                batchnorm1d_bwd_delta_z_rank2_cuda<<<(this->input_size + T - 1) / T, T>>>(
+                    this->d_mu_w, cu_bwd->d_jcb, cu_bwd->d_mu_a,
+                    this->d_mu_norm_batch, this->d_var_norm_batch, in_mu, in_var,
+                    this->epsilon, static_cast<int>(this->input_size),
+                    effective_batch, out_mu, out_var);
+            } else {
+                unsigned int grid_col = (this->input_size + num_threads - 1) / num_threads;
+                unsigned int grid_row = (effective_batch + num_threads - 1) / num_threads;
+                dim3 grid_size(grid_col, grid_row);
+                batchnorm_bwd_delta_z_cuda<<<grid_size, block_dim>>>(
+                    this->d_mu_w, cu_bwd->d_jcb, this->d_var_norm_batch, in_mu,
+                    in_var, this->epsilon, static_cast<int>(this->input_size),
+                    effective_batch, out_mu, out_var);
             }
-
-        } else {
-            int wihi = this->in_width * this->in_height;
-            int fi_batch = this->in_channels * effective_batch;
-
-            unsigned int grid_row_p =
-                (fi_batch + num_threads - 1) / num_threads;
-            unsigned int grid_col_p = (wihi + num_threads - 1) / num_threads;
-            dim3 dim_grid_p(grid_col_p, grid_row_p);
-
-            batchnorm2d_bwd_delta_w_cuda<<<dim_grid_p, block_dim>>>(
-                this->d_var_w, cu_next_bwd_states->d_mu_a,
-                this->d_mu_norm_batch, this->d_var_norm_batch,
-                cu_input_delta_states->d_delta_mu,
-                cu_input_delta_states->d_delta_var, this->epsilon, wihi,
-                this->in_channels, fi_batch, cu_temp_states->d_tmp_1,
-                cu_temp_states->d_tmp_2);
-
-            // Local pointer for swapping. Leverage the existing and
-            // not-yet-used memory blocks defined in GPU device to reduce the
-            // memory allocation
-            float *buf_mu_out = cu_output_delta_states->d_delta_mu;
-            float *buf_var_out = cu_output_delta_states->d_delta_var;
-            float *buf_mu_in = cu_temp_states->d_tmp_1;
-            float *buf_var_in = cu_temp_states->d_tmp_2;
-
-            batchnorm2d_bwd_dual_sum_reduction(
-                effective_batch, wihi, this->in_channels, buf_mu_in, buf_var_in,
-                buf_mu_out, buf_var_out, this->d_delta_mu_w,
-                this->d_delta_var_w);
-
+            cu_out->seq_len = seq_len;
+        }
+        if (this->param_update) {
+            unsigned int grid_size_w =
+                (this->input_size + num_threads - 1) / num_threads;
+            float *dw_mu = (c == 0) ? this->d_delta_mu_w : this->d_cf_mu_w;
+            float *dw_var = (c == 0) ? this->d_delta_var_w : this->d_cf_floor_w;
+            batchnorm_bwd_delta_w_cuda<<<grid_size_w, num_threads>>>(
+                this->d_var_w, cu_bwd->d_mu_a, this->d_mu_norm_batch,
+                this->d_var_norm_batch, in_mu, in_var, this->epsilon,
+                static_cast<int>(this->input_size), effective_batch, dw_mu,
+                dw_var);
             if (this->bias) {
-                batchnorm2d_bwd_delta_b_cuda<<<dim_grid_p, block_dim>>>(
-                    this->d_var_b, cu_input_delta_states->d_delta_mu,
-                    cu_input_delta_states->d_delta_var, this->epsilon, wihi,
-                    this->in_channels, fi_batch, buf_mu_in, buf_var_in);
-
-                batchnorm2d_bwd_dual_sum_reduction(
-                    effective_batch, wihi, this->in_channels, buf_mu_in,
-                    buf_var_in, buf_mu_out, buf_var_out, this->d_delta_mu_b,
-                    this->d_delta_var_b);
+                float *db_mu = (c == 0) ? this->d_delta_mu_b : this->d_cf_mu_b;
+                float *db_var = (c == 0) ? this->d_delta_var_b : this->d_cf_floor_b;
+                batchnorm_bwd_delta_b_cuda<<<grid_size_w, num_threads>>>(
+                    this->d_var_b, in_mu, in_var, this->epsilon,
+                    static_cast<int>(this->input_size), effective_batch, db_mu,
+                    db_var);
             }
         }
     }
-    if (state_udapte) {
-        if (this->in_channels == 0) {
-            unsigned int grid_row =
-                (effective_batch + num_threads - 1) / num_threads;
-            unsigned int grid_col =
-                (this->input_size + num_threads - 1) / num_threads;
-            dim3 grid_size(grid_col, grid_row);
+}
 
-            batchnorm_bwd_delta_z_cuda<<<grid_size, block_dim>>>(
-                this->d_mu_w, cu_next_bwd_states->d_jcb, this->d_var_norm_batch,
-                cu_input_delta_states->d_delta_mu,
-                cu_input_delta_states->d_delta_var, this->epsilon,
-                this->input_size, effective_batch,
-                cu_output_delta_states->d_delta_mu,
-                cu_output_delta_states->d_delta_var);
-
-        } else {
-            int fi_batch = this->in_channels * effective_batch;
-            int wihi = this->in_width * this->in_height;
-
-            unsigned int grid_row = (fi_batch + num_threads - 1) / num_threads;
-            unsigned int grid_col = (wihi + num_threads - 1) / num_threads;
-            dim3 grid_size(grid_col, grid_row);
-
-            batchnorm2d_bwd_delta_z_cuda<<<grid_size, block_dim>>>(
-                this->d_mu_w, cu_next_bwd_states->d_jcb, this->d_var_norm_batch,
-                cu_input_delta_states->d_delta_mu,
-                cu_input_delta_states->d_delta_var, this->epsilon, wihi,
-                this->in_channels, fi_batch, cu_output_delta_states->d_delta_mu,
-                cu_output_delta_states->d_delta_var);
-        }
+void BatchNorm2dCuda::forward_movable_var(BaseHiddenStates &input_states,
+                                          BaseHiddenStates & /*output_states*/,
+                                          BaseTempStates &temp_states,
+                                          BaseHiddenStates &nu_in,
+                                          BaseHiddenStates &nu_out) {
+    if (this->num_features == this->in_channels && this->in_channels > 0) {
+        auto *cu_in = dynamic_cast<HiddenStateCuda *>(&input_states);
+        auto *cu_nu_in = dynamic_cast<HiddenStateCuda *>(&nu_in);
+        auto *cu_nu_out = dynamic_cast<HiddenStateCuda *>(&nu_out);
+        int batch = input_states.block_size * input_states.seq_len;
+        int wihi = static_cast<int>(this->in_width * this->in_height);
+        int fi = static_cast<int>(this->in_channels);
+        constexpr unsigned int THREADS = 256;
+        dim3 grid(batch * fi, (wihi + THREADS - 1) / THREADS);
+        cf_bn2d_movable_var_cuda<<<grid, THREADS>>>(
+            this->d_mu_w, this->d_var_w, this->d_var_b, cu_in->d_mu_a,
+            cu_nu_in->d_var_a, this->d_mu_norm_batch, this->d_var_norm_batch,
+            this->epsilon, this->bias && this->num_biases > 0, wihi, fi,
+            cu_nu_out->d_var_a);
+        return;
     }
+    std::swap(this->d_mu_ra, this->d_mu_norm_batch);
+    std::swap(this->d_var_ra, this->d_var_norm_batch);
+    this->capfree_movable_var_by_forward(input_states, temp_states, nu_in,
+                                         nu_out, false);
+    std::swap(this->d_mu_ra, this->d_mu_norm_batch);
+    std::swap(this->d_var_ra, this->d_var_norm_batch);
 }
 
 std::unique_ptr<BaseLayer> BatchNorm2dCuda::to_host()

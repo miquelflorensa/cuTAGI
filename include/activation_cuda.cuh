@@ -29,7 +29,9 @@ __global__ void tanh_mean_var_cuda(float const *mu_z, float const *var_z,
 __global__ void mixture_relu_mean_var_cuda(float const *mu_z,
                                            float const *var_z, int num_states,
                                            float *mu_a, float *jcb,
-                                           float *var_a);
+                                           float *var_a,
+                                           float const *nu_in = nullptr,
+                                           float *nu_out = nullptr);
 
 __global__ void mixture_sigmoid_mean_var_cuda(float const *mu_z,
                                               float const *var_z,
@@ -205,6 +207,14 @@ class MixtureReLUCuda : public BaseLayerCuda {
     using BaseLayer::backward;
 
     void allocate_param_delta() override {};
+
+    void forward_movable_var(BaseHiddenStates &input_states,
+                             BaseHiddenStates &output_states,
+                             BaseTempStates &temp_states,
+                             BaseHiddenStates &nu_in,
+                             BaseHiddenStates &nu_out) override;
+
+    bool cf_nu_done = false;
 
     void update_weights() override {};
 

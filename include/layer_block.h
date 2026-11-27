@@ -106,6 +106,22 @@ class LayerBlock : public BaseLayer {
 #endif
 
     void preinit_layer() override;
+    void set_tf32(bool on) override;
+    void set_lowrank_norm(bool on) override;
+    void forward_movable_var(BaseHiddenStates &input_states,
+                             BaseHiddenStates &output_states,
+                             BaseTempStates &temp_states,
+                             BaseHiddenStates &nu_in,
+                             BaseHiddenStates &nu_out) override {}
+    bool capfree_fused_supported() const override;
+    void capfree_begin_fused() override;
+    void capfree_hold_fused() override;
+    void capfree_hold_deltas() override;
+    void capfree_store_floor() override;
+    float capfree_energy() override;
+    void capfree_collect_leaves(std::vector<BaseLayer *> &out) override;
+    void capfree_apply(float alpha, float var_scale = 1.0f) override;
+    void capfree_norm_project(int mode, std::vector<float> &norms) override;
 
     // DEBUG
     std::tuple<std::vector<std::vector<float>>, std::vector<std::vector<float>>,

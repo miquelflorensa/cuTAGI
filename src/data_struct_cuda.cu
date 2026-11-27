@@ -1,3 +1,5 @@
+#include <cstring>
+#include <map>
 #include "../include/config.h"
 #include "../include/cuda_error_checking.cuh"
 #include "../include/custom_logger.h"
@@ -36,31 +38,72 @@ void HiddenStateCuda::deallocate_memory() {
     this->d_jcb = nullptr;
 }
 
-void HiddenStateCuda::set_input_x(const std::vector<float> &mu_x,
-                                  const std::vector<float> &var_x,
-                                  const size_t block_size, const size_t seq_len)
-/*
- */
-{
-    size_t data_size = mu_x.size();
+namespace {
+__global__ void fill_ones_cuda(float *dst, size_t n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = 1.0f;
+}
+
+float *g_pinned_in = nullptr;
+size_t g_pinned_in_cap = 0;
+float *get_pinned_in(size_t n) {
+    if (n > g_pinned_in_cap) {
+        if (g_pinned_in != nullptr) cudaFreeHost(g_pinned_in);
+        g_pinned_in = nullptr;
+        if (cudaHostAlloc((void **)&g_pinned_in, n * sizeof(float),
+                          cudaHostAllocDefault) == cudaSuccess) {
+            g_pinned_in_cap = n;
+        } else {
+            g_pinned_in_cap = 0;
+        }
+    }
+    return g_pinned_in;
+}
+}  // namespace
+
+void HiddenStateCuda::set_input_x_ptr(const float *mu_x, const float *var_x,
+                                      size_t data_size, size_t block_size,
+                                      size_t seq_len) {
+    cudaSetDevice(this->device_idx);
+    assert(data_size <= this->size);
     this->actual_size = data_size / (block_size * seq_len);
     this->block_size = block_size;
     this->seq_len = seq_len;
 
-    for (int i = 0; i < data_size; i++) {
-        this->mu_a[i] = mu_x[i];
-        this->jcb[i] = 1.0f;
+    size_t bytes = data_size * sizeof(float);
+    float *pin = get_pinned_in(data_size);
+    if (pin != nullptr) {
+        std::memcpy(pin, mu_x, bytes);
+        cudaMemcpyAsync(this->d_mu_a, pin, bytes, cudaMemcpyHostToDevice);
+    } else {
+        cudaMemcpy(this->d_mu_a, mu_x, bytes, cudaMemcpyHostToDevice);
     }
-    if (var_x.size() == data_size) {
-        for (int i = 0; i < data_size; i++) {
-            this->var_a[i] = var_x[i];
+
+    if (var_x != nullptr) {
+        if (pin != nullptr) {
+            cudaStreamSynchronize(0);
+            std::memcpy(pin, var_x, bytes);
+            cudaMemcpyAsync(this->d_var_a, pin, bytes, cudaMemcpyHostToDevice);
+        } else {
+            cudaMemcpy(this->d_var_a, var_x, bytes, cudaMemcpyHostToDevice);
         }
     } else {
-        for (int i = 0; i < data_size; i++) {
-            this->var_a[i] = 0.0f;
-        }
+        cudaMemsetAsync(this->d_var_a, 0, bytes);
     }
-    this->chunks_to_device(data_size);
+
+    constexpr unsigned int T = 256;
+    unsigned int blocks = static_cast<unsigned int>((data_size + T - 1) / T);
+    if (blocks > 0) fill_ones_cuda<<<blocks, T>>>(this->d_jcb, data_size);
+    if (pin != nullptr) cudaStreamSynchronize(0);
+    CHECK_LAST_CUDA_ERROR();
+}
+
+void HiddenStateCuda::set_input_x(const std::vector<float> &mu_x,
+                                  const std::vector<float> &var_x,
+                                  const size_t block_size, const size_t seq_len) {
+    size_t data_size = mu_x.size();
+    const float *var_ptr = (var_x.size() == data_size) ? var_x.data() : nullptr;
+    this->set_input_x_ptr(mu_x.data(), var_ptr, data_size, block_size, seq_len);
 }
 
 void HiddenStateCuda::allocate_memory() {
@@ -244,6 +287,7 @@ DeltaStateCuda::~DeltaStateCuda()
 
 void DeltaStateCuda::deallocate_memory() {
     cudaSetDevice(this->device_idx);
+    this->cf_release();
     cudaFree(this->d_delta_mu);
     cudaFree(this->d_delta_var);
 
@@ -322,6 +366,15 @@ void DeltaStateCuda::copy_from(const BaseDeltaStates &source, int num_data)
                num_data * sizeof(float), cudaMemcpyDeviceToDevice);
     cudaMemcpy(this->d_delta_var, cu_source->d_delta_var,
                num_data * sizeof(float), cudaMemcpyDeviceToDevice);
+    this->cf_set_channels(cu_source->cf_n_mu, cu_source->cf_n_var);
+    for (int c = 1; c < cu_source->cf_n_mu; c++) {
+        cudaMemcpy(this->cf_mu_x[c - 1], cu_source->cf_mu_x[c - 1],
+                   num_data * sizeof(float), cudaMemcpyDeviceToDevice);
+    }
+    for (int c = 1; c < cu_source->cf_n_var; c++) {
+        cudaMemcpy(this->cf_var_x[c - 1], cu_source->cf_var_x[c - 1],
+                   num_data * sizeof(float), cudaMemcpyDeviceToDevice);
+    }
 
     CHECK_LAST_CUDA_ERROR();
 
@@ -336,13 +389,59 @@ void DeltaStateCuda::set_size(size_t new_size, size_t new_block_size)
     // Same as HiddenStateCuda
     if (new_size > this->size) {
         cudaDeviceSynchronize();
-        this->size = new_size;
+        int n_mu = this->cf_n_mu, n_var = this->cf_n_var;
         this->deallocate_memory();
+        this->size = new_size;
         this->allocate_memory();
         this->reset_zeros();
+        this->cf_set_channels(n_mu, n_var);
     }
     this->block_size = new_block_size;
     this->actual_size = new_size / new_block_size;
+}
+
+namespace {
+std::multimap<size_t, float *> cf_pool;
+
+float *cf_pool_get(size_t n) {
+    auto it = cf_pool.find(n);
+    if (it != cf_pool.end()) {
+        float *p = it->second;
+        cf_pool.erase(it);
+        return p;
+    }
+    float *p = nullptr;
+    if (cudaMalloc(&p, n * sizeof(float)) != cudaSuccess) {
+        for (auto &kv : cf_pool) cudaFree(kv.second);
+        cf_pool.clear();
+        cudaGetLastError();
+        if (cudaMalloc(&p, n * sizeof(float)) != cudaSuccess) {
+            LOG(LogLevel::ERROR,
+                "Cap-free fused backward: out of device memory.");
+        }
+    }
+    return p;
+}
+}  // namespace
+
+void DeltaStateCuda::cf_set_channels(int n_mu, int n_var) {
+    cudaSetDevice(this->device_idx);
+    while (static_cast<int>(this->cf_mu_x.size()) < n_mu - 1) {
+        this->cf_mu_x.push_back(cf_pool_get(this->size));
+    }
+    while (static_cast<int>(this->cf_var_x.size()) < n_var - 1) {
+        this->cf_var_x.push_back(cf_pool_get(this->size));
+    }
+    this->cf_n_mu = n_mu;
+    this->cf_n_var = n_var;
+}
+
+void DeltaStateCuda::cf_release() {
+    for (float *p : this->cf_mu_x) cf_pool.emplace(this->size, p);
+    for (float *p : this->cf_var_x) cf_pool.emplace(this->size, p);
+    this->cf_mu_x.clear();
+    this->cf_var_x.clear();
+    this->cf_n_mu = this->cf_n_var = 1;
 }
 
 void DeltaStateCuda::swap(BaseDeltaStates &other) {
@@ -355,6 +454,10 @@ void DeltaStateCuda::swap(BaseDeltaStates &other) {
         BaseDeltaStates::swap(other);
         std::swap(this->d_delta_mu, cu_other->d_delta_mu);
         std::swap(this->d_delta_var, cu_other->d_delta_var);
+        std::swap(this->cf_n_mu, cu_other->cf_n_mu);
+        std::swap(this->cf_n_var, cu_other->cf_n_var);
+        std::swap(this->cf_mu_x, cu_other->cf_mu_x);
+        std::swap(this->cf_var_x, cu_other->cf_var_x);
     } else {
         LOG(LogLevel::ERROR, "Swap input invalid.");
     }

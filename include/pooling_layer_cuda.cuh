@@ -11,7 +11,8 @@ class AvgPool2dCuda : public BaseLayerCuda {
     size_t row_zw = 0, col_z_ud = 0;
     bool overlap = true;
 
-    int *d_pool_idx, *d_z_ud_idx;
+    int *d_pool_idx = nullptr, *d_z_ud_idx = nullptr;
+    bool cf_nu_done = false;
 
     AvgPool2dCuda(size_t kernel_size, int stride = -1, int padding = 0,
                   int padding_type = 0, int device_idx = 0);
@@ -52,6 +53,12 @@ class AvgPool2dCuda : public BaseLayerCuda {
     void preinit_layer() override;
 
     void to(int device_idx_) override;
+    bool capfree_fused_supported() const override { return true; }
+    void forward_movable_var(BaseHiddenStates &input_states,
+                             BaseHiddenStates &output_states,
+                             BaseTempStates &temp_states,
+                             BaseHiddenStates &nu_in,
+                             BaseHiddenStates &nu_out) override;
 
    protected:
     void lazy_index_init();

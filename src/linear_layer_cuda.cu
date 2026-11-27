@@ -499,31 +499,65 @@ void LinearCuda::backward(BaseDeltaStates &input_delta_states,
     dim3 grid_dim(grid_col, grid_row);
     dim3 block_dim(threads, threads);
 
+    int n_mu = cu_input_delta_states->cf_n_mu;
+    int n_var = cu_input_delta_states->cf_n_var;
     if (state_udapte) {
-        linear_state_backward_cuda(
-            cu_input_delta_states, cu_output_delta_states, cu_next_bwd_states,
-            this->d_mu_w, this->input_size, this->output_size, effective_batch,
-            this->gemm);
-        cu_output_delta_states->seq_len = seq_len;
+        cu_output_delta_states->cf_set_channels(n_mu, n_var);
     }
 
-    if (this->param_update) {
-        linear_weight_backward_cuda(
-            cu_input_delta_states, cu_output_delta_states, cu_next_bwd_states,
-            this->d_var_w, this->input_size, this->output_size, effective_batch,
-            this->d_delta_mu_w, this->d_delta_var_w, this->gemm);
-
-        if (this->bias) {
-            unsigned int grid_row_b =
-                (this->output_size + threads - 1) / threads;
-            dim3 grid_dim_b(1, grid_row_b);
-
-            linear_bwd_delta_b<<<grid_dim_b, block_dim>>>(
-                this->d_var_b, cu_input_delta_states->d_delta_mu,
-                cu_input_delta_states->d_delta_var, this->input_size,
-                this->output_size, effective_batch, this->d_delta_mu_b,
-                this->d_delta_var_b);
+    auto run_channel = [&](int c) {
+        float *orig_in_mu = cu_input_delta_states->d_delta_mu;
+        float *orig_in_var = cu_input_delta_states->d_delta_var;
+        float *orig_out_mu = cu_output_delta_states->d_delta_mu;
+        float *orig_out_var = cu_output_delta_states->d_delta_var;
+        if (c > 0) {
+            cu_input_delta_states->d_delta_mu =
+                (c < n_mu) ? cu_input_delta_states->cf_mu(c) : orig_in_mu;
+            cu_input_delta_states->d_delta_var =
+                (c < n_var) ? cu_input_delta_states->cf_var(c) : orig_in_var;
+            cu_output_delta_states->d_delta_mu =
+                (c < n_mu) ? cu_output_delta_states->cf_mu(c) : orig_out_mu;
+            cu_output_delta_states->d_delta_var =
+                (c < n_var) ? cu_output_delta_states->cf_var(c) : orig_out_var;
         }
+        float *dst_dw_mu = (c == 0) ? this->d_delta_mu_w : this->d_cf_mu_w;
+        float *dst_dw_var = (c == 0) ? this->d_delta_var_w : this->d_cf_floor_w;
+        float *dst_db_mu = (c == 0) ? this->d_delta_mu_b : this->d_cf_mu_b;
+        float *dst_db_var = (c == 0) ? this->d_delta_var_b : this->d_cf_floor_b;
+
+        if (state_udapte) {
+            linear_state_backward_cuda(
+                cu_input_delta_states, cu_output_delta_states,
+                cu_next_bwd_states, this->d_mu_w, this->input_size,
+                this->output_size, effective_batch, this->gemm);
+            cu_output_delta_states->seq_len = seq_len;
+        }
+        if (this->param_update) {
+            linear_weight_backward_cuda(
+                cu_input_delta_states, cu_output_delta_states,
+                cu_next_bwd_states, this->d_var_w, this->input_size,
+                this->output_size, effective_batch, dst_dw_mu, dst_dw_var,
+                this->gemm);
+            if (this->bias) {
+                unsigned int grid_row_b =
+                    (this->output_size + threads - 1) / threads;
+                dim3 grid_dim_b(1, grid_row_b);
+                linear_bwd_delta_b<<<grid_dim_b, block_dim>>>(
+                    this->d_var_b, cu_input_delta_states->d_delta_mu,
+                    cu_input_delta_states->d_delta_var, this->input_size,
+                    this->output_size, effective_batch, dst_db_mu, dst_db_var);
+            }
+        }
+        cu_input_delta_states->d_delta_mu = orig_in_mu;
+        cu_input_delta_states->d_delta_var = orig_in_var;
+        cu_output_delta_states->d_delta_mu = orig_out_mu;
+        cu_output_delta_states->d_delta_var = orig_out_var;
+    };
+
+    // Channel 0 runs last if extra channels exist so orig_out_mu/d_cf_mu_w stay intact
+    int n_passes = std::max(n_mu, n_var);
+    for (int c = n_passes - 1; c >= 0; c--) {
+        run_channel(c);
     }
 }
 
@@ -684,4 +718,84 @@ std::unique_ptr<BaseLayer> LinearCuda::to_host()
     host_linear->var_b = this->var_b;
 
     return host_linear;
+}
+
+template <unsigned int TILE>
+__global__ void linear_fwd_movable_var_cuda(
+    float const *mu_w, float const *var_w, float const *var_b,
+    float const *mu_a, float const *nu_in, int input_size, int output_size,
+    int batch_size, bool bias, float *nu_out) {
+    __shared__ float s_mw2[TILE][TILE + 1];
+    __shared__ float s_vw[TILE][TILE + 1];
+    __shared__ float s_nu[TILE][TILE + 1];
+    __shared__ float s_ma2[TILE][TILE + 1];
+
+    int row = blockIdx.x * TILE + threadIdx.x;
+    int b = blockIdx.y * TILE + threadIdx.y;
+    float sum = 0.0f;
+    for (int t = 0; t < input_size; t += TILE) {
+        int w_row = blockIdx.x * TILE + threadIdx.y;
+        int w_col = t + threadIdx.x;
+        if (w_row < output_size && w_col < input_size) {
+            float m = mu_w[w_row * input_size + w_col];
+            s_mw2[threadIdx.y][threadIdx.x] = m * m;
+            s_vw[threadIdx.y][threadIdx.x] = var_w[w_row * input_size + w_col];
+        } else {
+            s_mw2[threadIdx.y][threadIdx.x] = 0.0f;
+            s_vw[threadIdx.y][threadIdx.x] = 0.0f;
+        }
+        int a_col = t + threadIdx.x;
+        if (b < batch_size && a_col < input_size) {
+            float m = mu_a[b * input_size + a_col];
+            s_ma2[threadIdx.y][threadIdx.x] = m * m;
+            s_nu[threadIdx.y][threadIdx.x] = nu_in[b * input_size + a_col];
+        } else {
+            s_ma2[threadIdx.y][threadIdx.x] = 0.0f;
+            s_nu[threadIdx.y][threadIdx.x] = 0.0f;
+        }
+        __syncthreads();
+        for (int k = 0; k < TILE; k++) {
+            sum += s_mw2[threadIdx.x][k] * s_nu[threadIdx.y][k] +
+                   s_vw[threadIdx.x][k] * s_ma2[threadIdx.y][k];
+        }
+        __syncthreads();
+    }
+    if (row < output_size && b < batch_size) {
+        if (bias) sum += var_b[row];
+        nu_out[b * output_size + row] = sum;
+    }
+}
+
+void LinearCuda::forward_movable_var(BaseHiddenStates &input_states,
+                                     BaseHiddenStates & /*output_states*/,
+                                     BaseTempStates & /*temp_states*/,
+                                     BaseHiddenStates &nu_in,
+                                     BaseHiddenStates &nu_out) {
+    auto *cu_in = dynamic_cast<HiddenStateCuda *>(&input_states);
+    auto *cu_nu_in = dynamic_cast<HiddenStateCuda *>(&nu_in);
+    auto *cu_nu_out = dynamic_cast<HiddenStateCuda *>(&nu_out);
+    int batch_size = input_states.block_size * input_states.seq_len;
+    constexpr unsigned int TILE = 16U;
+    dim3 block_dim(TILE, TILE, 1U);
+    dim3 grid_dim((this->output_size + TILE - 1) / TILE,
+                  (batch_size + TILE - 1) / TILE, 1U);
+    linear_fwd_movable_var_cuda<TILE><<<grid_dim, block_dim>>>(
+        this->d_mu_w, this->d_var_w, this->d_var_b, cu_in->d_mu_a,
+        cu_nu_in->d_var_a, static_cast<int>(this->input_size),
+        static_cast<int>(this->output_size), batch_size, this->bias,
+        cu_nu_out->d_var_a);
+}
+
+void linear_movable_var_cuda(const float *mu_a, const float *nu_in,
+                             const float *mu_w, const float *var_w,
+                             const float *var_b, int input_size,
+                             int output_size, int batch_size, bool bias,
+                             float *nu_out) {
+    constexpr unsigned int TILE = 16U;
+    dim3 block_dim(TILE, TILE, 1U);
+    dim3 grid_dim((output_size + TILE - 1) / TILE,
+                  (batch_size + TILE - 1) / TILE, 1U);
+    linear_fwd_movable_var_cuda<TILE><<<grid_dim, block_dim>>>(
+        mu_w, var_w, var_b, mu_a, nu_in, input_size, output_size, batch_size,
+        bias, nu_out);
 }

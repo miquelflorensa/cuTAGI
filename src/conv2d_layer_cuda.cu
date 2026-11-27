@@ -11,6 +11,7 @@
 #include "../include/config.h"
 #include "../include/conv2d_cuda_kernel.cuh"
 #include "../include/conv2d_layer.h"
+#include "../include/conv2d_gemm_cuda.cuh"
 #include "../include/conv2d_layer_cuda.cuh"
 #include "../include/cuda_error_checking.cuh"
 #include "../include/custom_logger.h"
@@ -415,10 +416,6 @@ void Conv2dCuda::forward(BaseHiddenStates &input_states,
         this->allocate_param_delta();
     }
 
-    if (this->idx_mwa_2.size() == 0) {
-        this->lazy_index_init();
-    }
-
     // Assign output dimensions
     cu_output_states->width = this->out_width;
     cu_output_states->height = this->out_height;
@@ -427,24 +424,32 @@ void Conv2dCuda::forward(BaseHiddenStates &input_states,
     cu_output_states->seq_len = seq_len;
     cu_output_states->actual_size = this->output_size;
 
-    // Launch kernel
-    int woho = this->out_width * this->out_height;
-    int wihi = this->in_width * this->in_height;
-    int woho_batch = woho * effective_batch;
-    int pad_idx = wihi * this->in_channels * effective_batch + 1;
+    int pad_tl = (this->padding > 0 && this->padding_type != 2) ? this->padding : 0;
+    ConvGemmDims gd{effective_batch,
+                    static_cast<int>(this->in_channels),
+                    static_cast<int>(this->out_channels),
+                    static_cast<int>(this->in_width),
+                    static_cast<int>(this->in_height),
+                    static_cast<int>(this->out_width),
+                    static_cast<int>(this->out_height),
+                    static_cast<int>(this->kernel_size),
+                    this->stride,
+                    pad_tl,
+                    this->use_tf32};
 
-    int threads = this->num_cuda_threads;
-    unsigned int grid_row = (this->out_channels + threads - 1) / threads;
-    unsigned int grid_col = (woho_batch + threads - 1) / threads;
+    const float *nu_a = nullptr;
+    float *nu_z = nullptr;
+    this->cf_nu_done = false;
+    if (this->cf_nu_in != nullptr && this->cf_nu_out != nullptr) {
+        nu_a = dynamic_cast<HiddenStateCuda *>(this->cf_nu_in)->d_var_a;
+        nu_z = dynamic_cast<HiddenStateCuda *>(this->cf_nu_out)->d_var_a;
+        this->cf_nu_done = true;
+    }
 
-    dim3 dim_grid(grid_col, grid_row);
-    dim3 dim_block(threads, threads);
-
-    conv2d_forward_cuda(cu_input_states, this->d_mu_w, this->d_var_w,
-                        this->d_mu_b, this->d_var_b, this->d_idx_mwa_2,
-                        this->out_channels, woho, this->in_channels, wihi,
-                        this->kernel_size, effective_batch, pad_idx, this->bias,
-                        cu_output_states);
+    conv2d_fwd_mean_var_gemm(gd, this->d_mu_w, this->d_var_w, this->d_mu_b,
+                             this->d_var_b, this->bias, cu_input_states->d_mu_a,
+                             cu_input_states->d_var_a, cu_output_states->d_mu_a,
+                             cu_output_states->d_var_a, nu_a, nu_z);
 
     // Update backward state for inferring parameters
     if (this->training) {
@@ -465,63 +470,82 @@ void Conv2dCuda::backward(BaseDeltaStates &input_delta_states,
         dynamic_cast<DeltaStateCuda *>(&input_delta_states);
     DeltaStateCuda *cu_output_delta_states =
         dynamic_cast<DeltaStateCuda *>(&output_delta_states);
-    TempStateCuda *cu_temp_states = dynamic_cast<TempStateCuda *>(&temp_states);
 
-    // Initialization
     int batch_size = input_delta_states.block_size;
     int seq_len = input_delta_states.seq_len;
     int effective_batch = batch_size * seq_len;
-    int threads = this->num_cuda_threads;
-    dim3 dim_block(threads, threads);
+    int woho = static_cast<int>(this->out_width * this->out_height);
+    int pad_tl = (this->padding > 0 && this->padding_type != 2) ? this->padding : 0;
 
-    // Launch kernel
-    int wihi = this->in_width * this->in_height;
-    int woho = this->out_width * this->out_height;
-    int row_zw_fo = this->row_zw * this->out_channels;
-    int pad_param_idx = this->num_weights + 1;
+    int n_mu = cu_input_delta_states->cf_n_mu;
+    int n_var = cu_input_delta_states->cf_n_var;
+    if (n_mu > 2 || n_var > 2) {
+        LOG(LogLevel::ERROR, "Conv2dCuda: at most 2 mean and 2 var channels.");
+    }
+    if (state_udapte) {
+        cu_output_delta_states->cf_set_channels(n_mu, n_var);
+    }
 
-    if (param_update) {
-        conv2d_param_backward_cuda(
-            cu_input_delta_states, cu_temp_states, cu_next_bwd_states,
-            this->d_var_w, this->d_idx_mwa_2, this->out_channels, woho,
-            this->in_channels, wihi, this->kernel_size, effective_batch,
-            this->d_delta_mu_w, this->d_delta_var_w);
+    const float *mu_out[2] = {nullptr, nullptr};
+    const float *var_out[2] = {nullptr, nullptr};
+    float *mu_in[2] = {nullptr, nullptr};
+    float *var_in[2] = {nullptr, nullptr};
+    float *mu_w_out[2] = {nullptr, nullptr};
+    float *var_w_out[2] = {nullptr, nullptr};
+    float *mu_b_out[2] = {nullptr, nullptr};
+    float *var_b_out[2] = {nullptr, nullptr};
 
-        if (this->bias) {
-            // Local pointer for swapping. Leverage the existing and
-            // not-yet-used memory blocks defined in GPU device to reduce the
-            // memory allocation
-            float *buf_mu_out = cu_output_delta_states->d_delta_mu;
-            float *buf_var_out = cu_output_delta_states->d_delta_var;
-            float *buf_mu_in = cu_temp_states->d_tmp_1;
-            float *buf_var_in = cu_temp_states->d_tmp_2;
-
-            conv2d_bwd_delta_b_dual_sum_reduction<float>(
-                this->d_var_b, cu_input_delta_states->d_delta_mu,
-                cu_input_delta_states->d_delta_var, effective_batch, woho,
-                this->out_channels, buf_mu_in, buf_var_in, buf_mu_out,
-                buf_var_out, this->d_delta_mu_b, this->d_delta_var_b);
+    for (int c = 0; c < n_mu; c++) {
+        mu_out[c] = cu_input_delta_states->cf_mu(c);
+        if (state_udapte) mu_in[c] = cu_output_delta_states->cf_mu(c);
+        if (c == 0) {
+            mu_w_out[0] = this->d_delta_mu_w;
+            mu_b_out[0] = this->d_delta_mu_b;
         }
     }
-
-    // NOTE: state need to be updated after parameter update
-    if (state_udapte) {
-        unsigned int grid_row_p = (effective_batch + threads - 1) / threads;
-        unsigned int grid_col_p =
-            (wihi * this->in_channels + threads - 1) / threads;
-        dim3 dim_grid_p(grid_col_p, grid_row_p);
-
-        permmute_jacobian_cuda<<<dim_grid_p, dim_block>>>(
-            cu_next_bwd_states->d_jcb, wihi, this->in_channels, effective_batch,
-            cu_temp_states->d_tmp_1);
-
-        conv2d_state_backward_cuda(
-            cu_input_delta_states, cu_temp_states, this->d_mu_w,
-            this->d_idx_mwa_2, this->d_idx_cov_zwa_1, this->d_idx_var_z_ud,
-            this->out_channels, woho, this->in_channels, wihi,
-            this->kernel_size, this->row_zw, row_zw_fo, effective_batch,
-            pad_param_idx, cu_output_delta_states);
+    for (int c = 0; c < n_var; c++) {
+        var_out[c] = cu_input_delta_states->cf_var(c);
+        if (state_udapte) var_in[c] = cu_output_delta_states->cf_var(c);
+        var_w_out[c] = (c == 0) ? this->d_delta_var_w : this->d_cf_floor_w;
+        var_b_out[c] = (c == 0) ? this->d_delta_var_b : this->d_cf_floor_b;
     }
+
+    if (this->param_update && this->bias && this->num_biases > 0) {
+        conv2d_bias_deltas_gemm(mu_out, var_out, n_mu, n_var, this->d_var_b,
+                                effective_batch,
+                                static_cast<int>(this->out_channels), woho,
+                                mu_b_out, var_b_out);
+    }
+
+    ConvGemmBackward args;
+    args.d = {effective_batch,
+              static_cast<int>(this->in_channels),
+              static_cast<int>(this->out_channels),
+              static_cast<int>(this->in_width),
+              static_cast<int>(this->in_height),
+              static_cast<int>(this->out_width),
+              static_cast<int>(this->out_height),
+              static_cast<int>(this->kernel_size),
+              this->stride,
+              pad_tl,
+              this->use_tf32};
+    args.mu_w = this->d_mu_w;
+    args.var_w = this->d_var_w;
+    args.mu_a = cu_next_bwd_states->d_mu_a;
+    args.jcb = cu_next_bwd_states->d_jcb;
+    args.n_mu = n_mu;
+    args.n_var = n_var;
+    args.mu_out = mu_out;
+    args.var_out = var_out;
+    if (state_udapte) {
+        args.mu_in = mu_in;
+        args.var_in = var_in;
+    }
+    if (this->param_update) {
+        args.mu_w_out = mu_w_out;
+        args.var_w_out = var_w_out;
+    }
+    conv2d_bwd_gemm(args);
 }
 
 std::unique_ptr<BaseLayer> Conv2dCuda::to_host()
@@ -550,9 +574,37 @@ void Conv2dCuda::preinit_layer() {
         }
     }
 
-    if (this->idx_mwa_2.size() == 0) {
-        this->lazy_index_init();
-    }
+    // Direct-2D GEMM path requires no index tables
 }
 
 void Conv2dCuda::to(int device_idx) { this->device_idx = device_idx; }
+
+void Conv2dCuda::forward_movable_var(BaseHiddenStates &input_states,
+                                     BaseHiddenStates &output_states,
+                                     BaseTempStates & /*temp_states*/,
+                                     BaseHiddenStates &nu_in,
+                                     BaseHiddenStates &nu_out) {
+    if (this->cf_nu_done) {
+        this->cf_nu_done = false;
+        return;
+    }
+    auto *cu_in = dynamic_cast<HiddenStateCuda *>(&input_states);
+    auto *cu_nu_in = dynamic_cast<HiddenStateCuda *>(&nu_in);
+    auto *cu_nu_out = dynamic_cast<HiddenStateCuda *>(&nu_out);
+    int batch = input_states.block_size * input_states.seq_len;
+    int pad_tl = (this->padding > 0 && this->padding_type != 2) ? this->padding : 0;
+    ConvGemmDims gd{batch,
+                    static_cast<int>(this->in_channels),
+                    static_cast<int>(this->out_channels),
+                    static_cast<int>(this->in_width),
+                    static_cast<int>(this->in_height),
+                    static_cast<int>(this->out_width),
+                    static_cast<int>(this->out_height),
+                    static_cast<int>(this->kernel_size),
+                    this->stride,
+                    pad_tl,
+                    this->use_tf32};
+    conv2d_fwd_movable_var_gemm(gd, this->d_mu_w, this->d_var_w, this->d_var_b,
+                                this->bias, cu_in->d_mu_a, cu_nu_in->d_var_a,
+                                cu_nu_out->d_var_a);
+}

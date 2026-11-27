@@ -2,6 +2,7 @@
 
 #include "../include/custom_logger.h"
 #include "../include/resnet_block.h"
+#include "../include/capfree.h"
 #include "../include/resnet_block_cuda.cuh"
 
 __global__ void add_shortcut_mean_var_cuda(float const *mu_s,
@@ -233,57 +234,73 @@ void ResNetBlockCuda::forward(BaseHiddenStates &input_states,
             }
         }
     }
-    // Store jacobian matrix for backward pass
-    if (this->training) {
+    if (this->training && !conv_recalibration_forward && this->shortcut == nullptr) {
         cudaSetDevice(this->device_idx);
-        HiddenStateCuda *cu_input_states =
-            dynamic_cast<HiddenStateCuda *>(&input_states);
-        BackwardStateCuda *cu_bwd_states =
+        auto *cu_input_states = dynamic_cast<HiddenStateCuda *>(&input_states);
+        auto *cu_bwd_states =
             dynamic_cast<BackwardStateCuda *>(this->bwd_states.get());
-
         int act_size = cu_input_states->actual_size * effective_batch;
         if (cu_bwd_states->size != act_size) {
             cu_bwd_states->size = act_size;
             cu_bwd_states->set_device_idx(cu_input_states->device_idx);
             cu_bwd_states->allocate_memory();
         }
-        cudaMemcpy(cu_bwd_states->d_mu_a, cu_input_states->d_mu_a,
-                   act_size * sizeof(float), cudaMemcpyDeviceToDevice);
-        cudaMemcpy(cu_bwd_states->d_jcb, cu_input_states->d_jcb,
-                   act_size * sizeof(float), cudaMemcpyDeviceToDevice);
+        cudaMemcpyAsync(cu_bwd_states->d_jcb, cu_input_states->d_jcb,
+                        act_size * sizeof(float), cudaMemcpyDeviceToDevice);
     }
 
-    // Make a copy of input states for residual connection
     this->input_z->copy_from(input_states, this->input_size * effective_batch);
-    this->main_block->forward(input_states, output_states, temp_states);
+
+    BaseHiddenStates *nu_in = this->cf_nu_in;
+    BaseHiddenStates *nu_out = this->cf_nu_out;
+    if (nu_in != nullptr) {
+        int size = this->input_z->size;
+        if (this->cf_nu_x == nullptr || this->cf_nu_x->size < size) {
+            this->cf_nu_x = std::make_shared<HiddenStateCuda>(
+                size, this->_batch_size, this->device_idx);
+            this->cf_nu_sc = std::make_shared<HiddenStateCuda>(
+                size, this->_batch_size, this->device_idx);
+        }
+        cudaMemcpyAsync(
+            dynamic_cast<HiddenStateCuda *>(this->cf_nu_x.get())->d_var_a,
+            dynamic_cast<HiddenStateCuda *>(nu_in)->d_var_a,
+            this->input_size * effective_batch * sizeof(float),
+            cudaMemcpyDeviceToDevice);
+    }
+
+    capfree_forward_layer(*this->main_block, input_states, output_states,
+                          temp_states, nu_in, nu_out);
 
     int num_states = effective_batch * this->output_size;
     constexpr unsigned int THREADS = 256;
     unsigned int grid_size = (num_states + THREADS - 1) / THREADS;
-    HiddenStateCuda *cu_output_states =
-        dynamic_cast<HiddenStateCuda *>(&output_states);
+    auto *cu_output_states = dynamic_cast<HiddenStateCuda *>(&output_states);
 
-    // Shortcut
-    if (this->shortcut != nullptr)  // use a transformation function to match
-                                    // the output size of the main block
-    {
-        this->shortcut->forward(*this->input_z, *this->shortcut_output_z,
-                                temp_states);
-
-        HiddenStateCuda *cu_shortcut_output_z =
+    if (this->shortcut != nullptr) {
+        capfree_forward_layer(*this->shortcut, *this->input_z,
+                              *this->shortcut_output_z, temp_states,
+                              nu_in ? this->cf_nu_x.get() : nullptr,
+                              nu_in ? this->cf_nu_sc.get() : nullptr);
+        auto *cu_sc =
             dynamic_cast<HiddenStateCuda *>(this->shortcut_output_z.get());
-
         add_shortcut_mean_var_cuda<<<grid_size, THREADS>>>(
-            cu_shortcut_output_z->d_mu_a, cu_shortcut_output_z->d_var_a,
-            num_states, cu_output_states->d_mu_a, cu_output_states->d_var_a);
-
+            cu_sc->d_mu_a, cu_sc->d_var_a, num_states,
+            cu_output_states->d_mu_a, cu_output_states->d_var_a);
+        if (nu_in != nullptr) {
+            capfree_add_cuda<<<grid_size, THREADS>>>(
+                dynamic_cast<HiddenStateCuda *>(this->cf_nu_sc.get())->d_var_a,
+                num_states, dynamic_cast<HiddenStateCuda *>(nu_out)->d_var_a);
+        }
     } else {
-        HiddenStateCuda *cu_shortcut_output_z =
-            dynamic_cast<HiddenStateCuda *>(this->input_z.get());
-
+        auto *cu_sc = dynamic_cast<HiddenStateCuda *>(this->input_z.get());
         add_shortcut_mean_var_cuda<<<grid_size, THREADS>>>(
-            cu_shortcut_output_z->d_mu_a, cu_shortcut_output_z->d_var_a,
-            num_states, cu_output_states->d_mu_a, cu_output_states->d_var_a);
+            cu_sc->d_mu_a, cu_sc->d_var_a, num_states,
+            cu_output_states->d_mu_a, cu_output_states->d_var_a);
+        if (nu_in != nullptr) {
+            capfree_add_cuda<<<grid_size, THREADS>>>(
+                dynamic_cast<HiddenStateCuda *>(this->cf_nu_x.get())->d_var_a,
+                num_states, dynamic_cast<HiddenStateCuda *>(nu_out)->d_var_a);
+        }
     }
 
     output_states.width = this->out_width;
@@ -310,17 +327,16 @@ void ResNetBlockCuda::backward(BaseDeltaStates &input_delta_states,
                                BaseTempStates &temp_states, bool state_update)
 /**/
 {
-    int effective_batch = this->_batch_size;
-    // Make a copy of delta input used later for residual connection
+    int seq_len = input_delta_states.seq_len;
+    int effective_batch = input_delta_states.block_size * seq_len;
     this->input_delta_z->copy_from(input_delta_states,
                                    this->output_size * effective_batch);
+    this->input_delta_z->seq_len = seq_len;
 
     this->main_block->backward(input_delta_states, output_delta_states,
                                temp_states, state_update);
 
-    DeltaStateCuda *cu_output_delta_states =
-        dynamic_cast<DeltaStateCuda *>(&output_delta_states);
-
+    auto *cu_out = dynamic_cast<DeltaStateCuda *>(&output_delta_states);
     int num_states = effective_batch * this->input_size;
     constexpr unsigned int THREADS = 256;
     unsigned int grid_size = (num_states + THREADS - 1) / THREADS;
@@ -329,28 +345,46 @@ void ResNetBlockCuda::backward(BaseDeltaStates &input_delta_states,
         this->shortcut->backward(*this->input_delta_z,
                                  *this->shortcut_output_delta_z, temp_states,
                                  state_update);
-
-        DeltaStateCuda *cu_shortcut_delta_z =
+        auto *cu_sc =
             dynamic_cast<DeltaStateCuda *>(this->shortcut_output_delta_z.get());
-
-        add_shortcut_mean_var_cuda<<<grid_size, THREADS>>>(
-            cu_shortcut_delta_z->d_delta_mu, cu_shortcut_delta_z->d_delta_var,
-            num_states, cu_output_delta_states->d_delta_mu,
-            cu_output_delta_states->d_delta_var);
-
+        if (cu_out->cf_multichannel()) {
+            for (int c = 0; c < cu_out->cf_n_mu; c++) {
+                capfree_add_cuda<<<grid_size, THREADS>>>(
+                    cu_sc->cf_mu(c), num_states, cu_out->cf_mu(c));
+            }
+            for (int c = 0; c < cu_out->cf_n_var; c++) {
+                capfree_add_cuda<<<grid_size, THREADS>>>(
+                    cu_sc->cf_var(c), num_states, cu_out->cf_var(c));
+            }
+            cu_sc->cf_release();
+            dynamic_cast<DeltaStateCuda *>(this->input_delta_z.get())->cf_release();
+        } else {
+            add_shortcut_mean_var_cuda<<<grid_size, THREADS>>>(
+                cu_sc->d_delta_mu, cu_sc->d_delta_var, num_states,
+                cu_out->d_delta_mu, cu_out->d_delta_var);
+        }
     } else {
-        DeltaStateCuda *cu_input_delta_z =
-            dynamic_cast<DeltaStateCuda *>(this->input_delta_z.get());
-
-        BackwardStateCuda *cu_bwd_states =
-            dynamic_cast<BackwardStateCuda *>(this->bwd_states.get());
-
-        add_shortcut_delta_cuda<<<grid_size, THREADS>>>(
-            cu_input_delta_z->d_delta_mu, cu_input_delta_z->d_delta_var,
-            cu_bwd_states->d_jcb, num_states,
-            cu_output_delta_states->d_delta_mu,
-            cu_output_delta_states->d_delta_var);
+        auto *cu_in_d = dynamic_cast<DeltaStateCuda *>(this->input_delta_z.get());
+        auto *cu_bwd = dynamic_cast<BackwardStateCuda *>(this->bwd_states.get());
+        if (cu_out->cf_multichannel()) {
+            for (int c = 0; c < cu_out->cf_n_mu; c++) {
+                capfree_add_jcb_cuda<<<grid_size, THREADS>>>(
+                    cu_in_d->cf_mu(c), cu_bwd->d_jcb, 1, num_states,
+                    cu_out->cf_mu(c));
+            }
+            for (int c = 0; c < cu_out->cf_n_var; c++) {
+                capfree_add_jcb_cuda<<<grid_size, THREADS>>>(
+                    cu_in_d->cf_var(c), cu_bwd->d_jcb, 2, num_states,
+                    cu_out->cf_var(c));
+            }
+            cu_in_d->cf_release();
+        } else {
+            add_shortcut_delta_cuda<<<grid_size, THREADS>>>(
+                cu_in_d->d_delta_mu, cu_in_d->d_delta_var, cu_bwd->d_jcb,
+                num_states, cu_out->d_delta_mu, cu_out->d_delta_var);
+        }
     }
+    cu_out->seq_len = seq_len;
 }
 
 void ResNetBlockCuda::update_weights()
@@ -463,4 +497,51 @@ ResNetBlockCuda::get_norm_mean_var() {
     }
 
     return {mu_ras, var_ras, mu_norms, var_norms};
+}
+
+void ResNetBlockCuda::set_tf32(bool on) {
+    this->main_block->set_tf32(on);
+    if (this->shortcut != nullptr) this->shortcut->set_tf32(on);
+}
+void ResNetBlockCuda::set_lowrank_norm(bool on) {
+    this->main_block->set_lowrank_norm(on);
+    if (this->shortcut != nullptr) this->shortcut->set_lowrank_norm(on);
+}
+bool ResNetBlockCuda::capfree_fused_supported() const {
+    return this->main_block->capfree_fused_supported() &&
+           (this->shortcut == nullptr ||
+            this->shortcut->capfree_fused_supported());
+}
+void ResNetBlockCuda::capfree_begin_fused() {
+    this->main_block->capfree_begin_fused();
+    if (this->shortcut != nullptr) this->shortcut->capfree_begin_fused();
+}
+void ResNetBlockCuda::capfree_hold_fused() {
+    this->main_block->capfree_hold_fused();
+    if (this->shortcut != nullptr) this->shortcut->capfree_hold_fused();
+}
+void ResNetBlockCuda::capfree_hold_deltas() {
+    this->main_block->capfree_hold_deltas();
+    if (this->shortcut != nullptr) this->shortcut->capfree_hold_deltas();
+}
+void ResNetBlockCuda::capfree_store_floor() {
+    this->main_block->capfree_store_floor();
+    if (this->shortcut != nullptr) this->shortcut->capfree_store_floor();
+}
+float ResNetBlockCuda::capfree_energy() {
+    float q = this->main_block->capfree_energy();
+    if (this->shortcut != nullptr) q += this->shortcut->capfree_energy();
+    return q;
+}
+void ResNetBlockCuda::capfree_collect_leaves(std::vector<BaseLayer *> &out) {
+    this->main_block->capfree_collect_leaves(out);
+    if (this->shortcut != nullptr) this->shortcut->capfree_collect_leaves(out);
+}
+void ResNetBlockCuda::capfree_apply(float alpha, float var_scale) {
+    this->main_block->capfree_apply(alpha, var_scale);
+    if (this->shortcut != nullptr) this->shortcut->capfree_apply(alpha, var_scale);
+}
+void ResNetBlockCuda::capfree_norm_project(int mode, std::vector<float> &norms) {
+    this->main_block->capfree_norm_project(mode, norms);
+    if (this->shortcut != nullptr) this->shortcut->capfree_norm_project(mode, norms);
 }

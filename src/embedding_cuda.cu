@@ -193,6 +193,31 @@ void EmbeddingCuda::backward(BaseDeltaStates &input_delta_states,
     }
 }
 
+void EmbeddingCuda::forward_movable_var(BaseHiddenStates & /*input_states*/,
+                                        BaseHiddenStates &output_states,
+                                        BaseTempStates & /*temp_states*/,
+                                        BaseHiddenStates & /*nu_in*/,
+                                        BaseHiddenStates &nu_out) {
+    auto *cu_out = dynamic_cast<HiddenStateCuda *>(&output_states);
+    auto *cu_nu_out = dynamic_cast<HiddenStateCuda *>(&nu_out);
+    size_t n = static_cast<size_t>(output_states.block_size) *
+               output_states.seq_len * output_states.actual_size;
+    cudaMemcpyAsync(cu_nu_out->d_var_a, cu_out->d_var_a, n * sizeof(float),
+                    cudaMemcpyDeviceToDevice);
+}
+
+void EmbeddingCuda::capfree_hold_deltas() {
+    BaseLayerCuda::capfree_hold_deltas();
+    cudaMemsetAsync(this->d_delta_mu_w, 0, this->num_weights * sizeof(float));
+    cudaMemsetAsync(this->d_delta_var_w, 0, this->num_weights * sizeof(float));
+}
+
+void EmbeddingCuda::capfree_store_floor() {
+    BaseLayerCuda::capfree_store_floor();
+    cudaMemsetAsync(this->d_delta_mu_w, 0, this->num_weights * sizeof(float));
+    cudaMemsetAsync(this->d_delta_var_w, 0, this->num_weights * sizeof(float));
+}
+
 void EmbeddingCuda::update_weights() {
     this->update_weight_rows(this->segments.d_touched_row,
                              this->num_touched_rows, this->embedding_dim);

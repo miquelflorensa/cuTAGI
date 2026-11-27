@@ -1,4 +1,5 @@
 #include "../include/bindings/main_bindings.h"
+#include "../include/capfree.h"
 
 PYBIND11_MODULE(cutagi, modo) {
     modo.doc() =
@@ -49,4 +50,8 @@ PYBIND11_MODULE(cutagi, modo) {
     bind_closed_form_softmax(modo);
     bind_embedding(modo);
     bind_positional_encoding(modo);
+    modo.def("set_lowrank_norm", &cutagi_set_lowrank_norm, pybind11::arg("on"),
+             "Globally enable/disable exact low-rank normalization Jacobians.");
+    modo.def("get_lowrank_norm", &cutagi_lowrank_norm_enabled,
+             "Return whether exact low-rank normalization Jacobians are enabled.");
 }

@@ -1,6 +1,8 @@
 #include <vector>
 
 #include "../include/attention_cuda.cuh"
+#include "../include/capfree.h"
+#include <cstdlib>
 #include "../include/attention_cuda_kernel.cuh"
 #include "../include/cuda_error_checking.cuh"
 #include "../include/linear_layer_cuda.cuh"
@@ -161,6 +163,9 @@ MultiheadAttentionCuda::MultiheadAttentionCuda(
     this->head_dim = embed_dim / num_heads;
     this->bias = bias;
     this->device_idx = device_idx;
+    this->lowrank_norm = cutagi_lowrank_norm_enabled();
+    const char *cf_env = std::getenv("CUTAGI_ATTN_CFSOFTMAX");
+    this->use_cfsoftmax = (cf_env != nullptr && cf_env[0] == '1');
     this->num_weights = embed_dim * 3 * embed_dim;
     this->num_biases = this->bias ? 3 * embed_dim : 0;
 
@@ -274,31 +279,37 @@ void MultiheadAttentionCuda::forward(BaseHiddenStates &input_states,
         mu_q, var_q, mu_k, var_k, batch_size, num_heads, timestep, head_dim,
         attn_states.d_mu_qk, attn_states.d_var_qk);
 
-    remax_input.set_size(qk_size, num_rows);
-    remax_input.seq_len = 1;
-    cudaMemcpy(remax_input.d_mu_a, attn_states.d_mu_qk, qk_size * sizeof(float),
-               cudaMemcpyDeviceToDevice);
-    cudaMemcpy(remax_input.d_var_a, attn_states.d_var_qk,
-               qk_size * sizeof(float), cudaMemcpyDeviceToDevice);
-    if (this->use_causal_mask) {
-        apply_causal_mask_pre_remax_kernel<<<blocks_for(qk_size), THREADS>>>(
-            remax_input.d_mu_a, remax_input.d_var_a, batch_size, num_heads,
-            timestep);
+    if (this->use_cfsoftmax) {
+        attn_cfsoftmax_fwd_cuda<<<num_rows, ATTN_SOFTMAX_THREADS>>>(
+            attn_states.d_mu_qk, attn_states.d_var_qk, timestep,
+            this->use_causal_mask, attn_states.d_mu_att_score,
+            attn_states.d_var_att_score, attn_states.d_j_mqk);
+    } else {
+        remax_input.set_size(qk_size, num_rows);
+        remax_input.seq_len = 1;
+        cudaMemcpy(remax_input.d_mu_a, attn_states.d_mu_qk,
+                   qk_size * sizeof(float), cudaMemcpyDeviceToDevice);
+        cudaMemcpy(remax_input.d_var_a, attn_states.d_var_qk,
+                   qk_size * sizeof(float), cudaMemcpyDeviceToDevice);
+        if (this->use_causal_mask) {
+            apply_causal_mask_pre_remax_kernel<<<blocks_for(qk_size), THREADS>>>(
+                remax_input.d_mu_a, remax_input.d_var_a, batch_size, num_heads,
+                timestep);
+        }
+        remax_output.set_size(qk_size, num_rows);
+        remax_layer->forward(remax_input, remax_output, remax_temp);
+        if (this->use_causal_mask) {
+            apply_causal_mask_post_remax_kernel<<<blocks_for(qk_size), THREADS>>>(
+                remax_output.d_mu_a, remax_output.d_var_a, remax_output.d_jcb,
+                batch_size, num_heads, timestep);
+        }
+        cudaMemcpy(attn_states.d_mu_att_score, remax_output.d_mu_a,
+                   qk_size * sizeof(float), cudaMemcpyDeviceToDevice);
+        cudaMemcpy(attn_states.d_var_att_score, remax_output.d_var_a,
+                   qk_size * sizeof(float), cudaMemcpyDeviceToDevice);
+        cudaMemcpy(attn_states.d_j_mqk, remax_output.d_jcb,
+                   qk_size * sizeof(float), cudaMemcpyDeviceToDevice);
     }
-
-    remax_output.set_size(qk_size, num_rows);
-    remax_layer->forward(remax_input, remax_output, remax_temp);
-    if (this->use_causal_mask) {
-        apply_causal_mask_post_remax_kernel<<<blocks_for(qk_size), THREADS>>>(
-            remax_output.d_mu_a, remax_output.d_var_a, remax_output.d_jcb,
-            batch_size, num_heads, timestep);
-    }
-    cudaMemcpy(attn_states.d_mu_att_score, remax_output.d_mu_a,
-               qk_size * sizeof(float), cudaMemcpyDeviceToDevice);
-    cudaMemcpy(attn_states.d_var_att_score, remax_output.d_var_a,
-               qk_size * sizeof(float), cudaMemcpyDeviceToDevice);
-    cudaMemcpy(attn_states.d_j_mqk, remax_output.d_jcb, qk_size * sizeof(float),
-               cudaMemcpyDeviceToDevice);
 
     att_score_value_kernel<<<blocks_for(comp_size), THREADS>>>(
         attn_states.d_mu_att_score, attn_states.d_var_att_score,
@@ -360,7 +371,16 @@ void MultiheadAttentionCuda::backward(BaseDeltaStates &input_delta_states,
         head_dim, attn_delta_states.d_delta_mu_att_score,
         attn_delta_states.d_delta_var_att_score);
 
-    if (this->center_score_delta) {
+    if (this->lowrank_norm) {
+        int num_rows = batch_size * num_heads * timestep;
+        attn_softmax_rank1_bwd_cuda<<<num_rows, ATTN_SOFTMAX_THREADS>>>(
+            attn_states.d_mu_att_score,
+            this->use_cfsoftmax ? nullptr : remax_layer->d_jcb_m,
+            this->use_cfsoftmax ? nullptr : remax_layer->d_mu_mt, timestep,
+            this->use_causal_mask, this->use_cfsoftmax,
+            attn_delta_states.d_delta_mu_att_score,
+            attn_delta_states.d_delta_var_att_score);
+    } else if (this->center_score_delta) {
         int num_rows = batch_size * num_heads * timestep;
         center_delta_score_kernel<<<blocks_for(num_rows), THREADS>>>(
             attn_states.d_mu_att_score, num_rows, timestep,
@@ -380,13 +400,14 @@ void MultiheadAttentionCuda::backward(BaseDeltaStates &input_delta_states,
         delta_mu_k = attn_delta_states.d_delta_mu_k_rope;
         delta_var_k = attn_delta_states.d_delta_var_k_rope;
     }
+    const float *jcb_for_qk = this->lowrank_norm ? nullptr : attn_states.d_j_mqk;
     mha_delta_query_kernel<<<blocks_for(comp_size), THREADS>>>(
         mu_k, attn_delta_states.d_delta_mu_att_score,
-        attn_delta_states.d_delta_var_att_score, attn_states.d_j_mqk,
+        attn_delta_states.d_delta_var_att_score, jcb_for_qk,
         batch_size, num_heads, timestep, head_dim, delta_mu_q, delta_var_q);
     mha_delta_key_kernel<<<blocks_for(comp_size), THREADS>>>(
         mu_q, attn_delta_states.d_delta_mu_att_score,
-        attn_delta_states.d_delta_var_att_score, attn_states.d_j_mqk,
+        attn_delta_states.d_delta_var_att_score, jcb_for_qk,
         batch_size, num_heads, timestep, head_dim, delta_mu_k, delta_var_k);
     if (this->use_rope) {
         rope_backward_kernel<<<blocks_for(comp_size / 2), THREADS>>>(
@@ -430,6 +451,82 @@ void MultiheadAttentionCuda::backward(BaseDeltaStates &input_delta_states,
                 batch_seq, this->d_delta_mu_b, this->d_delta_var_b);
         }
     }
+    CHECK_LAST_CUDA_ERROR();
+}
+
+namespace {
+float *g_cf_attn_buf = nullptr;
+size_t g_cf_attn_cap = 0;
+float *cf_attn_buffer(size_t n) {
+    if (n > g_cf_attn_cap) {
+        cudaFree(g_cf_attn_buf);
+        CHECK_CUDA_ERROR(cudaMalloc(&g_cf_attn_buf, n * sizeof(float)));
+        g_cf_attn_cap = n;
+    }
+    return g_cf_attn_buf;
+}
+}  // namespace
+
+void MultiheadAttentionCuda::forward_movable_var(
+    BaseHiddenStates &input_states, BaseHiddenStates & /*output_states*/,
+    BaseTempStates & /*temp_states*/, BaseHiddenStates &nu_in,
+    BaseHiddenStates &nu_out) {
+    auto *cu_in = dynamic_cast<HiddenStateCuda *>(&input_states);
+    auto *cu_nu_in = dynamic_cast<HiddenStateCuda *>(&nu_in);
+    auto *cu_nu_out = dynamic_cast<HiddenStateCuda *>(&nu_out);
+
+    int batch_size = cu_in->block_size;
+    int timestep = this->seq_len;
+    int num_heads = this->num_heads;
+    int head_dim = this->head_dim;
+    int batch_seq = batch_size * timestep;
+    int qkv_size = 3 * this->embed_dim;
+    size_t comp_size = static_cast<size_t>(batch_seq) * this->embed_dim;
+    size_t qk_size =
+        static_cast<size_t>(batch_size) * num_heads * timestep * timestep;
+
+    float *buf = cf_attn_buffer(10 * comp_size + qk_size);
+    float *nu_qkv = buf;
+    float *nu_q = nu_qkv + 3 * comp_size;
+    float *nu_k = nu_q + comp_size;
+    float *nu_v = nu_k + comp_size;
+    float *nu_q_rope = nu_v + comp_size;
+    float *nu_k_rope = nu_q_rope + comp_size;
+    float *nu_sv = nu_k_rope + comp_size;
+    float *sink = nu_sv + comp_size;
+    float *nu_att = sink + comp_size;
+
+    linear_movable_var_cuda(cu_in->d_mu_a, cu_nu_in->d_var_a, this->d_mu_w,
+                            this->d_var_w, this->d_var_b, this->embed_dim,
+                            qkv_size, batch_seq, this->bias, nu_qkv);
+
+    separate_in_proj_components_kernel<<<blocks_for(comp_size), THREADS>>>(
+        nu_qkv, nu_qkv, batch_size, num_heads, timestep, head_dim, sink, nu_q,
+        sink, nu_k, sink, nu_v);
+
+    const float *mu_q = attn_states.d_mu_q, *mu_k = attn_states.d_mu_k;
+    if (this->use_rope) {
+        apply_rope_kernel<<<blocks_for(comp_size / 2), THREADS>>>(
+            nu_q, nu_q, d_cos_cache, d_sin_cache, batch_size, num_heads,
+            timestep, head_dim, sink, nu_q_rope);
+        apply_rope_kernel<<<blocks_for(comp_size / 2), THREADS>>>(
+            nu_k, nu_k, d_cos_cache, d_sin_cache, batch_size, num_heads,
+            timestep, head_dim, sink, nu_k_rope);
+        nu_q = nu_q_rope;
+        nu_k = nu_k_rope;
+        mu_q = attn_states.d_mu_q_rope;
+        mu_k = attn_states.d_mu_k_rope;
+    }
+
+    capfree_score_movable_var_kernel<<<blocks_for(qk_size), THREADS>>>(
+        mu_q, nu_q, mu_k, nu_k, attn_states.d_j_mqk, batch_size, num_heads,
+        timestep, head_dim, nu_att);
+    capfree_score_value_movable_var_kernel<<<blocks_for(comp_size), THREADS>>>(
+        attn_states.d_mu_att_score, nu_att, attn_states.d_mu_v, nu_v,
+        batch_size, num_heads, timestep, head_dim, nu_sv);
+    project_output_forward_kernel<<<blocks_for(comp_size), THREADS>>>(
+        nu_sv, nu_sv, batch_size, num_heads, timestep, head_dim, sink,
+        cu_nu_out->d_var_a);
     CHECK_LAST_CUDA_ERROR();
 }
 

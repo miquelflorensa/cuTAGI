@@ -12,6 +12,18 @@ __global__ void fill_bwd_states_on_device(float const *mu_a_in,
                                           float *mu_a, float *jcb);
 
 __global__ void fill_output_states_on_device(int size, float *jcb);
+__global__ void capfree_add_cuda(float const *x, int size, float *y);
+__global__ void capfree_add_jcb_cuda(float const *x, float const *jcb,
+                                     int power, int size, float *y);
+
+void capfree_cuda_energy_reset();
+double capfree_cuda_energy_total();
+double *capfree_cuda_energy_vec_reset(size_t n);
+void capfree_cuda_energy_vec_read(double *d_vec, std::vector<double> &out);
+void capfree_cuda_set_extras(float wd, float wd_bn, float bn_mult,
+                             float prec_forget, float prec_temp,
+                             float prec_forget_head, float prec_temp_head);
+extern thread_local bool conv_recalibration_forward;
 
 class BaseLayerCuda : public BaseLayer {
    public:
@@ -25,6 +37,11 @@ class BaseLayerCuda : public BaseLayer {
     float *d_delta_var_b = nullptr;
     int *d_neg_var_count = nullptr;
     unsigned int num_cuda_threads = 16;
+
+    float *d_cf_mu_w = nullptr, *d_cf_var_w = nullptr, *d_cf_floor_w = nullptr;
+    float *d_cf_mu_b = nullptr, *d_cf_var_b = nullptr, *d_cf_floor_b = nullptr;
+    float *d_cf_v0_w = nullptr, *d_cf_v0_b = nullptr;
+    float cf_norm0 = 0.0f;
 
     BaseLayerCuda();
 
@@ -72,6 +89,26 @@ class BaseLayerCuda : public BaseLayer {
     std::vector<ParameterTuple> parameters() override;
 
     void copy_params_from(const BaseLayer &source);
+
+    void forward_movable_var(BaseHiddenStates &input_states,
+                             BaseHiddenStates &output_states,
+                             BaseTempStates &temp_states,
+                             BaseHiddenStates &nu_in,
+                             BaseHiddenStates &nu_out) override;
+    void capfree_begin_fused() override;
+    void capfree_hold_fused() override;
+    void capfree_hold_deltas() override;
+    void capfree_store_floor() override;
+    float capfree_energy() override;
+    void capfree_energy_into(double *d_slot) override;
+    void capfree_apply(float alpha, float var_scale = 1.0f) override;
+    void capfree_norm_project(int mode, std::vector<float> &norms) override;
+    void capfree_allocate_buffers();
+    void capfree_movable_var_by_forward(BaseHiddenStates &input_states,
+                                        BaseTempStates &temp_states,
+                                        BaseHiddenStates &nu_in,
+                                        BaseHiddenStates &nu_out,
+                                        bool linear_in_input);
 
    protected:
     virtual void allocate_param_memory();

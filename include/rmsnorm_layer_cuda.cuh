@@ -40,6 +40,13 @@ class RMSNormCuda : public BaseLayerCuda {
                   BaseTempStates &temp_states,
                   bool state_udapte = true) override;
 
+    bool lowrank_norm = true;
+    void set_lowrank_norm(bool on) override { this->lowrank_norm = on; }
+    void forward_movable_var(BaseHiddenStates &input_states,
+                             BaseHiddenStates &output_states,
+                             BaseTempStates &temp_states,
+                             BaseHiddenStates &nu_in,
+                             BaseHiddenStates &nu_out) override;
     std::unique_ptr<BaseLayer> to_host() override;
 
    protected:

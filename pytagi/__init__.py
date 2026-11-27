@@ -1,4 +1,4 @@
-from cutagi import manual_seed
+from cutagi import get_lowrank_norm, manual_seed, set_lowrank_norm
 
 import pytagi.cuda as cuda
 from pytagi.metric import HRCSoftmaxMetric

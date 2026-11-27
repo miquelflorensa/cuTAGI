@@ -118,7 +118,15 @@ class MultiheadAttentionCuda : public BaseLayerCuda {
 
     void init_weight_bias() override;
 
+    bool lowrank_norm = true;
+    bool use_cfsoftmax = false;
     void set_tf32(bool on) override;
+    void set_lowrank_norm(bool on) override { this->lowrank_norm = on; }
+    void forward_movable_var(BaseHiddenStates &input_states,
+                             BaseHiddenStates &output_states,
+                             BaseTempStates &temp_states,
+                             BaseHiddenStates &nu_in,
+                             BaseHiddenStates &nu_out) override;
 
     void forward(BaseHiddenStates &input_states,
                  BaseHiddenStates &output_states,

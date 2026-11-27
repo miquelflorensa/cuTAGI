@@ -1,6 +1,7 @@
 #include "../include/cuda_error_checking.cuh"
 #include "../include/custom_logger.h"
 #include "../include/data_struct_cuda.cuh"
+#include "../include/capfree.h"
 #include "../include/rmsnorm_layer_cuda.cuh"
 #include "../include/rmsnorm_layer_cuda_kernel.cuh"
 
@@ -18,6 +19,7 @@ RMSNormCuda::RMSNormCuda(const std::vector<int> &normalized_shape, float eps,
     : normalized_shape(normalized_shape), epsilon(eps), gain_w(gain_w) {
     this->bias = false;
     this->device_idx = device_idx;
+    this->lowrank_norm = cutagi_lowrank_norm_enabled();
     if (this->normalized_shape.size() != 1) {
         LOG(LogLevel::ERROR, "Normalized shape provided are not supported.");
     }
@@ -107,11 +109,20 @@ void RMSNormCuda::backward(BaseDeltaStates &input_delta_states,
     int ni = this->input_size;
 
     if (state_udapte) {
-        rmsnorm_bwd_delta_z_cuda<<<num_blocks(effective_batch * ni),
-                                   NUM_THREADS>>>(
-            this->d_mu_w, d_rms_ra, cu_in_delta->d_delta_mu,
-            cu_in_delta->d_delta_var, this->epsilon, ni, effective_batch,
-            cu_out_delta->d_delta_mu, cu_out_delta->d_delta_var);
+        if (this->lowrank_norm && cu_bwd != nullptr && cu_bwd->d_mu_a != nullptr) {
+            rmsnorm_bwd_delta_z_rank1_cuda<<<effective_batch,
+                                             RMSNORM_STAT_THREADS>>>(
+                this->d_mu_w, cu_bwd->d_mu_a, cu_bwd->d_jcb, d_rms_ra,
+                cu_in_delta->d_delta_mu, cu_in_delta->d_delta_var,
+                this->epsilon, ni, cu_out_delta->d_delta_mu,
+                cu_out_delta->d_delta_var);
+        } else {
+            rmsnorm_bwd_delta_z_cuda<<<num_blocks(effective_batch * ni),
+                                       NUM_THREADS>>>(
+                this->d_mu_w, d_rms_ra, cu_in_delta->d_delta_mu,
+                cu_in_delta->d_delta_var, this->epsilon, ni, effective_batch,
+                cu_out_delta->d_delta_mu, cu_out_delta->d_delta_var);
+        }
         cu_out_delta->seq_len = seq_len;
     }
     if (this->param_update) {
@@ -129,6 +140,23 @@ void RMSNormCuda::backward(BaseDeltaStates &input_delta_states,
             partial_mu, partial_var, this->d_var_w, ni, row_tiles,
             this->d_delta_mu_w, this->d_delta_var_w);
     }
+    CHECK_LAST_CUDA_ERROR();
+}
+
+void RMSNormCuda::forward_movable_var(BaseHiddenStates &input_states,
+                                      BaseHiddenStates & /*output_states*/,
+                                      BaseTempStates & /*temp_states*/,
+                                      BaseHiddenStates &nu_in,
+                                      BaseHiddenStates &nu_out) {
+    auto *cu_in = dynamic_cast<HiddenStateCuda *>(&input_states);
+    auto *cu_nu_in = dynamic_cast<HiddenStateCuda *>(&nu_in);
+    auto *cu_nu_out = dynamic_cast<HiddenStateCuda *>(&nu_out);
+    int effective_batch = input_states.block_size * input_states.seq_len;
+    int ni = static_cast<int>(this->input_size);
+    rmsnorm_fwd_movable_var_cuda<<<num_blocks(effective_batch * ni),
+                                   NUM_THREADS>>>(
+        this->d_mu_w, this->d_var_w, cu_in->d_mu_a, cu_nu_in->d_var_a,
+        d_rms_ra, this->epsilon, ni, effective_batch, cu_nu_out->d_var_a);
     CHECK_LAST_CUDA_ERROR();
 }
 
