@@ -23,8 +23,10 @@ from capfree_vision.metrics import evaluate_model
 from capfree_vision.models import build_resnet18
 
 
-def schedule(kind: str, t: float, v0: float, v1: float) -> float:
+def schedule(kind: str, t: float, v0: float, v1: float, warm: float = 0.0) -> float:
     t = min(max(t, 0.0), 1.0)
+    if warm > 0.0 and t < warm:
+        return v0 * (t / warm)
     if kind == "const":
         return v0
     if kind == "cos":
@@ -123,6 +125,7 @@ def main():
     p.add_argument("--step_scale", type=float, default=1.0)
     p.add_argument("--step_final", type=float, default=0.0)
     p.add_argument("--step_sched", type=str, default="cos")
+    p.add_argument("--step_warm", type=float, default=0.0)
     p.add_argument("--wd_total", type=float, default=2.3)
     p.add_argument("--wd_sched", type=str, default="cos")
     p.add_argument("--wd_bn_mult", type=float, default=0.0)
@@ -199,7 +202,7 @@ def main():
 
         for x, y in train_loader:
             frac = gstep / max(total_steps - 1, 1)
-            net.capfree_step_scale = schedule(args.step_sched, frac, args.step_scale, args.step_final)
+            net.capfree_step_scale = schedule(args.step_sched, frac, args.step_scale, args.step_final, warm=args.step_warm)
             wd_cur = schedule(args.wd_sched, frac, wd0, 0.0) if wd0 > 0 else 0.0
             net.capfree_wd = wd_cur
             net.capfree_wd_bn = args.wd_bn_mult * wd_cur
