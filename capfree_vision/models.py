@@ -25,57 +25,59 @@ def build_resnet18(
     dataset: str,
     num_classes: int,
     gain: float = 0.1,
+    bn_gain: float = -1.0,
     act: str = "mixture_relu",
     head: str = "cfsoftmax",
+    layout: str = "s1sp",
     seed: int = 0,
 ) -> Sequential:
-    """Build s1sp ResNet-18 (Conv -> act -> BN, 1x1/s2 sympad shortcuts, zero HRC tree)."""
+    """Build ResNet-18: layout='s1sp' (Conv->act->BN) or layout='std' (PyTorch Conv->BN->act + post-res act)."""
     pytagi.manual_seed(seed)
     act_cls = ACTS[act]
+    bg = gain if bn_gain < 0 else bn_gain
+    is_std = (layout == "std")
+    if layout not in ("s1sp", "std"):
+        raise ValueError(f"Unknown layout: {layout}")
 
     def bn(c: int):
-        return BatchNorm2d(c, gain_weight=gain, gain_bias=gain)
+        return BatchNorm2d(c, gain_weight=bg, gain_bias=bg)
 
-    def cba(cin: int, cout: int, k: int, stride: int = 1, padding: int = 1, padding_type: int = 1):
-        return [
-            Conv2d(
-                cin, cout, k, bias=False, stride=stride, padding=padding,
-                padding_type=padding_type, gain_weight=gain, gain_bias=gain,
-            ),
-            act_cls(),
-            bn(cout),
-        ]
+    def cba(cin: int, cout: int, k: int, stride: int = 1, padding: int = 1, padding_type: int = 1, with_act: bool = True):
+        conv = Conv2d(
+            cin, cout, k, bias=False, stride=stride, padding=padding,
+            padding_type=padding_type, gain_weight=gain, gain_bias=gain,
+        )
+        if is_std:
+            return [conv, bn(cout), act_cls()] if with_act else [conv, bn(cout)]
+        return [conv, act_cls(), bn(cout)] if with_act else [conv, bn(cout)]
 
     def block(cin: int, cout: int, down: bool = False):
-        first = cba(cin, cout, 3, 2, 1, 3) if down else cba(cin, cout, 3)
-        main = LayerBlock(*first, *cba(cout, cout, 3))
+        first = cba(cin, cout, 3, 2, 1, 3, with_act=True) if down else cba(cin, cout, 3, with_act=True)
+        second = cba(cout, cout, 3, with_act=(not is_std))
+        main = LayerBlock(*first, *second)
         if not down:
-            return [ResNetBlock(main)]
-        sc = LayerBlock(
-            Conv2d(cin, cout, 1, bias=False, stride=2, padding=0, padding_type=3, gain_weight=gain),
-            bn(cout),
-        )
-        return [ResNetBlock(main, sc)]
+            res = [ResNetBlock(main)]
+        else:
+            sc = LayerBlock(
+                Conv2d(cin, cout, 1, bias=False, stride=2, padding=0, padding_type=3, gain_weight=gain),
+                bn(cout),
+            )
+            res = [ResNetBlock(main, sc)]
+        if is_std:
+            res.append(act_cls())
+        return res
 
     if dataset in ("cifar10", "cifar100"):
-        stem = [
-            Conv2d(3, 64, 3, bias=False, stride=1, padding=1, in_width=32, in_height=32, gain_weight=gain),
-            act_cls(),
-            bn(64),
-        ]
+        c0 = Conv2d(3, 64, 3, bias=False, stride=1, padding=1, in_width=32, in_height=32, gain_weight=gain)
+        stem = [c0, bn(64), act_cls()] if is_std else [c0, act_cls(), bn(64)]
         pool_k = 4
     elif dataset == "tinyimagenet":
-        stem = [
-            Conv2d(3, 64, 3, bias=False, stride=1, padding=1, in_width=64, in_height=64, gain_weight=gain),
-            act_cls(),
-            bn(64),
-        ]
+        c0 = Conv2d(3, 64, 3, bias=False, stride=1, padding=1, in_width=64, in_height=64, gain_weight=gain)
+        stem = [c0, bn(64), act_cls()] if is_std else [c0, act_cls(), bn(64)]
         pool_k = 8
     elif dataset == "imagenet":
-        stem = [
-            Conv2d(3, 64, 6, bias=False, stride=2, padding=2, in_width=224, in_height=224, gain_weight=gain),
-            act_cls(),
-            bn(64),
+        c0 = Conv2d(3, 64, 6, bias=False, stride=2, padding=2, in_width=224, in_height=224, gain_weight=gain)
+        stem = ([c0, bn(64), act_cls()] if is_std else [c0, act_cls(), bn(64)]) + [
             AvgPool2d(3, stride=2, padding=1, padding_type=2),
         ]
         pool_k = 7

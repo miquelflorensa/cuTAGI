@@ -115,6 +115,8 @@ def main():
     p.add_argument("--num_workers", type=int, default=-1)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--gain", type=float, default=0.1)
+    p.add_argument("--bn_gain", type=float, default=-1.0)
+    p.add_argument("--layout", type=str, default="s1sp", choices=["s1sp", "std"])
     p.add_argument("--act", type=str, default="mixture_relu", choices=["mixture_relu", "relu"])
     p.add_argument("--lowrank_norm", type=int, default=1)
     p.add_argument("--tf32", type=int, default=1)
@@ -161,7 +163,8 @@ def main():
 
     net = build_resnet18(
         args.dataset, num_classes=num_classes, gain=args.gain,
-        act=args.act, head="cfsoftmax", seed=args.seed,
+        bn_gain=args.bn_gain, act=args.act, head="cfsoftmax",
+        layout=args.layout, seed=args.seed,
     )
     net.to_device("cuda")
     net.set_tf32(bool(args.tf32))
