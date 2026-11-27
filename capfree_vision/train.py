@@ -53,7 +53,8 @@ class MeanAvg:
         if self.avg is None:
             self.avg = {k: [v[0].copy(), v[2].copy()] for k, v in sd.items()}
             return
-        a = (1.0 - self.decay) if self.decay > 0.0 else (1.0 / self.n)
+        eff_d = min(self.decay, (1.0 + self.n) / (10.0 + self.n)) if self.decay > 0.0 else 0.0
+        a = (1.0 - eff_d) if self.decay > 0.0 else (1.0 / self.n)
         for k, v in sd.items():
             self.avg[k][0] += a * (v[0] - self.avg[k][0])
             self.avg[k][1] += a * (v[2] - self.avg[k][1])
@@ -73,7 +74,6 @@ def recalibrate_bn(net, recal_loader, n_batches: int) -> None:
 
 
 def collect_health(net) -> Dict[str, float]:
-    net.params_to_host()
     sd = net.state_dict_arrays()
     conv_vars, bn_gammas = [], []
     head_norm, head_var = 0.0, 0.0
@@ -223,7 +223,6 @@ def main():
             need_ema = ema_avg is not None and (gstep % args.ema_every == 0)
             need_swa = swa_avg is not None and (frac >= args.swa_start) and (gstep % args.swa_every == 0)
             if need_ema or need_swa:
-                net.params_to_host()
                 sd_snap = net.state_dict_arrays()
                 if need_ema:
                     ema_avg.add(sd_snap)
@@ -264,12 +263,10 @@ def main():
         # Evaluate EMA / SWA periodically and on final epochs
         do_avg_eval = ((epoch + 1) % args.avg_eval_every == 0) or (epoch + 1 >= args.epochs - 4) or (epoch + 1 == args.epochs)
         if do_avg_eval and ((ema_avg is not None and ema_avg.n > 0) or (swa_avg is not None and swa_avg.n > 0)):
-            net.params_to_host()
             live_sd = net.state_dict_arrays()
             for name, avg in (("ema", ema_avg), ("swa", swa_avg)):
                 if avg is not None and avg.n > 0:
                     net.load_state_dict_arrays(avg.state_with_live_vars(live_sd))
-                    net.params_to_device()
                     recalibrate_bn(net, recal_loader, args.recal_batches)
                     ev_a = evaluate_model(net, val_loader, num_classes)
                     rec[name] = ev_a
@@ -281,7 +278,6 @@ def main():
                     if epoch + 1 == args.epochs:
                         net.save(os.path.join(args.out_dir, f"{args.tag}_{name}_final.bin"))
             net.load_state_dict_arrays(live_sd)
-            net.params_to_device()
 
         cand = max([ev_live["top1"]] + [rec[k]["top1"] for k in ("ema", "swa") if k in rec])
         if cand > best_top1:
