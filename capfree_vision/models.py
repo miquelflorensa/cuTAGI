@@ -1,4 +1,4 @@
-"""Clean ResNet-18 (s1sp) architectures for CIFAR-10/100, TinyImageNet-200, and ImageNet-1k."""
+"""Clean ResNet-18 architectures for CIFAR-10/100, TinyImageNet-200, and ImageNet-1k."""
 
 import pytagi
 from pytagi.nn import (
@@ -31,7 +31,7 @@ def build_resnet18(
     layout: str = "s1sp",
     seed: int = 0,
 ) -> Sequential:
-    """Build ResNet-18: layout='s1sp' (Conv->act->BN) or layout='std' (PyTorch Conv->BN->act + post-res act)."""
+    """Build ResNet-18: layout='s1sp' (Conv->act->BN) or layout='std' (canonical He et al., 2016 Conv->BN->act + post-res act)."""
     pytagi.manual_seed(seed)
     act_cls = ACTS[act]
     bg = gain if bn_gain < 0 else bn_gain

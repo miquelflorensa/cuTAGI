@@ -186,6 +186,7 @@ BaseLayerCuda::~BaseLayerCuda()
     cudaFree(d_delta_mu_b);
     cudaFree(d_delta_var_b);
     cudaFree(d_neg_var_count);
+    cudaFree(d_cf_ch_norm0);
     cudaFree(d_cf_mu_w);
     cudaFree(d_cf_var_w);
     cudaFree(d_cf_floor_w);
@@ -691,11 +692,47 @@ __global__ void cfx_scale_cuda(float *mu, float *var, size_t n, float c,
     }
 }
 
+__global__ void cfx_ch_retract_cuda(float *mu, float *ch_norm0, size_t fan_in,
+                                    int init_only) {
+    __shared__ double smem[256];
+    size_t c = static_cast<size_t>(blockIdx.x);
+    float *w = mu + c * fan_in;
+    double sum = 0.0;
+    for (size_t j = threadIdx.x; j < fan_in; j += blockDim.x) {
+        double v = static_cast<double>(w[j]);
+        sum += v * v;
+    }
+    smem[threadIdx.x] = sum;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) smem[threadIdx.x] += smem[threadIdx.x + stride];
+        __syncthreads();
+    }
+    __shared__ float scale_sh;
+    if (threadIdx.x == 0) {
+        float nrm = static_cast<float>(sqrt(smem[0]));
+        if (init_only) {
+            ch_norm0[c] = nrm;
+            scale_sh = 1.0f;
+        } else {
+            float n0 = ch_norm0[c];
+            scale_sh = (nrm > 1e-12f && n0 > 0.0f) ? (n0 / nrm) : 1.0f;
+        }
+    }
+    __syncthreads();
+    if (!init_only) {
+        float sc = scale_sh;
+        for (size_t j = threadIdx.x; j < fan_in; j += blockDim.x) {
+            w[j] *= sc;
+        }
+    }
+}
+
 __global__ void capfree_apply_cuda(
     float alpha, float var_scale, float const *delta_mu, float const *delta_var,
     float const *delta_floor, size_t size, float *mu, float *var,
     int *negative_var_count, float decay, float *v0,
-    float prec_forget, float prec_temp) {
+    float prec_forget, float prec_temp, float head_prior_frac) {
     size_t col = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (col >= size) return;
     float var_prior = var[col];
@@ -705,7 +742,11 @@ __global__ void capfree_apply_cuda(
     float var_post = fmaxf(var_prior + var_scale * delta_var[col], fl);
     float step = alpha * delta_mu[col];
     if (!isfinite(step)) step = 0.0f;
-    mu[col] = (mu[col] + step) * (1.0f - decay);
+    float prior_pull =
+        (head_prior_frac > 0.0f && v0 != nullptr && v0[col] > 0.0f)
+            ? fminf(head_prior_frac * (var_prior / v0[col]), 0.5f) * mu[col]
+            : 0.0f;
+    mu[col] = (mu[col] + step - prior_pull) * (1.0f - decay);
     if (var_post > 0.0f && isfinite(var_post)) {
         if (v0 != nullptr && (prec_forget > 0.0f || prec_temp != 1.0f)) {
             float lam_prior = 1.0f / var_prior;
@@ -734,14 +775,17 @@ struct CfExtras {
     float prec_temp = 1.0f;
     float prec_forget_head = -1.0f;
     float prec_temp_head = -1.0f;
+    float head_alpha_cap = -1.0f;
+    float head_prior_frac = 0.0f;
 } g_cfx;
 }  // namespace
 
 void capfree_cuda_set_extras(float wd, float wd_bn, float bn_mult,
                              float prec_forget, float prec_temp,
-                             float prec_forget_head, float prec_temp_head) {
+                             float prec_forget_head, float prec_temp_head,
+                             float head_alpha_cap, float head_prior_frac) {
     g_cfx = {wd, wd_bn, bn_mult, prec_forget, prec_temp, prec_forget_head,
-             prec_temp_head};
+             prec_temp_head, head_alpha_cap, head_prior_frac};
 }
 
 void capfree_cuda_energy_reset() {
@@ -851,6 +895,9 @@ void BaseLayerCuda::capfree_apply(float alpha, float var_scale) {
     bool is_head = (lt == LayerType::Linear);
 
     float a_eff = is_norm ? (alpha * g_cfx.bn_mult) : alpha;
+    if (is_head && g_cfx.head_alpha_cap > 0.0f && a_eff > g_cfx.head_alpha_cap) {
+        a_eff = g_cfx.head_alpha_cap;
+    }
     float decay_w = is_norm ? g_cfx.wd_bn : g_cfx.wd;
     float pf = (is_head && g_cfx.prec_forget_head >= 0.0f)
                    ? g_cfx.prec_forget_head
@@ -858,8 +905,9 @@ void BaseLayerCuda::capfree_apply(float alpha, float var_scale) {
     float pt = (is_head && g_cfx.prec_temp_head >= 0.0f)
                    ? g_cfx.prec_temp_head
                    : g_cfx.prec_temp;
+    float hp = is_head ? g_cfx.head_prior_frac : 0.0f;
 
-    bool need_v0 = (pf > 0.0f || pt != 1.0f);
+    bool need_v0 = (pf > 0.0f || pt != 1.0f || hp > 0.0f);
     if (need_v0) {
         if (this->num_weights > 0 && this->d_cf_v0_w == nullptr) {
             cudaMalloc(&this->d_cf_v0_w, this->num_weights * sizeof(float));
@@ -876,19 +924,34 @@ void BaseLayerCuda::capfree_apply(float alpha, float var_scale) {
         capfree_apply_cuda<<<b, T>>>(
             a_eff, var_scale, this->d_cf_mu_w, this->d_cf_var_w,
             this->d_cf_floor_w, this->num_weights, this->d_mu_w, this->d_var_w,
-            this->d_neg_var_count, decay_w, this->d_cf_v0_w, pf, pt);
+            this->d_neg_var_count, decay_w, this->d_cf_v0_w, pf, pt, hp);
     }
     if (this->bias && this->num_biases > 0) {
         unsigned int b = static_cast<unsigned int>((this->num_biases + T - 1) / T);
         capfree_apply_cuda<<<b, T>>>(
             a_eff, var_scale, this->d_cf_mu_b, this->d_cf_var_b,
             this->d_cf_floor_b, this->num_biases, this->d_mu_b, this->d_var_b,
-            this->d_neg_var_count, 0.0f, this->d_cf_v0_b, pf, pt);
+            this->d_neg_var_count, 0.0f, this->d_cf_v0_b, pf, pt, 0.0f);
     }
 }
 
 void BaseLayerCuda::capfree_norm_project(int mode, std::vector<float> &norms) {
     if (this->get_layer_type() != LayerType::Conv2d || this->num_weights == 0) {
+        return;
+    }
+    if (mode == 3 && this->out_channels > 0 &&
+        this->num_weights % this->out_channels == 0) {
+        constexpr unsigned int T = 256;
+        size_t fan_in = this->num_weights / this->out_channels;
+        unsigned int C = static_cast<unsigned int>(this->out_channels);
+        if (this->d_cf_ch_norm0 == nullptr) {
+            cudaMalloc(&this->d_cf_ch_norm0, this->out_channels * sizeof(float));
+            cfx_ch_retract_cuda<<<C, T>>>(this->d_mu_w, this->d_cf_ch_norm0,
+                                          fan_in, 1);
+            return;
+        }
+        cfx_ch_retract_cuda<<<C, T>>>(this->d_mu_w, this->d_cf_ch_norm0,
+                                      fan_in, 0);
         return;
     }
     constexpr unsigned int T = 256;

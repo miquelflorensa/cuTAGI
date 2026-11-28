@@ -63,6 +63,8 @@ class Sequential {
     float capfree_prec_temp = 1.0f;
     float capfree_prec_forget_head = -1.0f;
     float capfree_prec_temp_head = -1.0f;
+    float capfree_head_alpha_cap = -1.0f;
+    float capfree_head_prior_frac = 0.0f;
     int capfree_layer_alpha_mode = 0;  // 0: off, 1: Conv2d only, 2: all weighted leaves
     float capfree_layer_alpha_p = 0.5f;
     float capfree_layer_alpha_clip = 5.0f;

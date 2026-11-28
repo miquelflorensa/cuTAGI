@@ -22,7 +22,9 @@ double *capfree_cuda_energy_vec_reset(size_t n);
 void capfree_cuda_energy_vec_read(double *d_vec, std::vector<double> &out);
 void capfree_cuda_set_extras(float wd, float wd_bn, float bn_mult,
                              float prec_forget, float prec_temp,
-                             float prec_forget_head, float prec_temp_head);
+                             float prec_forget_head, float prec_temp_head,
+                             float head_alpha_cap = -1.0f,
+                             float head_prior_frac = 0.0f);
 extern thread_local bool conv_recalibration_forward;
 
 class BaseLayerCuda : public BaseLayer {
@@ -42,6 +44,7 @@ class BaseLayerCuda : public BaseLayer {
     float *d_cf_mu_b = nullptr, *d_cf_var_b = nullptr, *d_cf_floor_b = nullptr;
     float *d_cf_v0_w = nullptr, *d_cf_v0_b = nullptr;
     float cf_norm0 = 0.0f;
+    float *d_cf_ch_norm0 = nullptr;
 
     BaseLayerCuda();
 

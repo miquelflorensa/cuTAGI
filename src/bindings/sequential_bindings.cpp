@@ -112,6 +112,10 @@ void bind_sequential(pybind11::module_& m) {
                        &Sequential::capfree_prec_forget_head)
         .def_readwrite("capfree_prec_temp_head",
                        &Sequential::capfree_prec_temp_head)
+        .def_readwrite("capfree_head_alpha_cap",
+                       &Sequential::capfree_head_alpha_cap)
+        .def_readwrite("capfree_head_prior_frac",
+                       &Sequential::capfree_head_prior_frac)
         .def_readwrite("capfree_layer_alpha_mode",
                        &Sequential::capfree_layer_alpha_mode)
         .def_readwrite("capfree_layer_alpha_p",

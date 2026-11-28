@@ -386,6 +386,22 @@ class Sequential:
         self._cpp_backend.capfree_prec_temp_head = value
 
     @property
+    def capfree_head_alpha_cap(self) -> float:
+        return self._cpp_backend.capfree_head_alpha_cap
+
+    @capfree_head_alpha_cap.setter
+    def capfree_head_alpha_cap(self, value: float):
+        self._cpp_backend.capfree_head_alpha_cap = value
+
+    @property
+    def capfree_head_prior_frac(self) -> float:
+        return self._cpp_backend.capfree_head_prior_frac
+
+    @capfree_head_prior_frac.setter
+    def capfree_head_prior_frac(self, value: float):
+        self._cpp_backend.capfree_head_prior_frac = value
+
+    @property
     def capfree_layer_alpha_mode(self) -> int:
         return self._cpp_backend.capfree_layer_alpha_mode
 

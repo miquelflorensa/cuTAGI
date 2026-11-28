@@ -846,7 +846,9 @@ void Sequential::capfree_finish_step(double numer, double denom_noise,
                                 this->capfree_prec_forget,
                                 this->capfree_prec_temp,
                                 this->capfree_prec_forget_head,
-                                this->capfree_prec_temp_head);
+                                this->capfree_prec_temp_head,
+                                this->capfree_head_alpha_cap,
+                                this->capfree_head_prior_frac);
     }
 #endif
     if (layer_alpha_on) {

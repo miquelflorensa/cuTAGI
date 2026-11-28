@@ -134,6 +134,8 @@ def main():
     p.add_argument("--layer_alpha_mode", type=int, default=1)
     p.add_argument("--layer_alpha_p", type=float, default=0.5)
     p.add_argument("--layer_alpha_clip", type=float, default=5.0)
+    p.add_argument("--head_alpha_cap", type=float, default=1.0, help="Exact Newton head cap (<=0 disables)")
+    p.add_argument("--head_prior_frac", type=float, default=0.0, help="Exact Gaussian head prior natural gradient (-1 = auto B/N = 1/steps_per_epoch)")
     p.add_argument("--prec_forget_head", type=float, default=-1.0)
     p.add_argument("--prec_temp_head", type=float, default=-1.0)
     p.add_argument("--proj_every", type=int, default=0)
@@ -146,6 +148,7 @@ def main():
     p.add_argument("--recal_batches", type=int, default=50)
     p.add_argument("--avg_eval_every", type=int, default=10)
     p.add_argument("--save_every", type=int, default=0)
+    p.add_argument("--resume", type=str, default="", help="Checkpoint .bin path to resume from")
     args = p.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -167,6 +170,10 @@ def main():
         layout=args.layout, seed=args.seed,
     )
     net.to_device("cuda")
+    if args.resume:
+        net.load(args.resume)
+        net.params_to_device()
+        print(f"[{args.tag}] Resumed weights/vars from {args.resume}", flush=True)
     net.set_tf32(bool(args.tf32))
     net.set_lowrank_norm(bool(args.lowrank_norm))
 
@@ -175,6 +182,9 @@ def main():
     net.capfree_layer_alpha_mode = args.layer_alpha_mode
     net.capfree_layer_alpha_p = args.layer_alpha_p
     net.capfree_layer_alpha_clip = args.layer_alpha_clip
+    hp_val = (1.0 / max(steps_per_epoch, 1)) if args.head_prior_frac < 0 else args.head_prior_frac
+    net.capfree_head_alpha_cap = args.head_alpha_cap
+    net.capfree_head_prior_frac = hp_val
     net.capfree_prec_forget_head = args.prec_forget_head
     net.capfree_prec_temp_head = args.prec_temp_head
 
@@ -187,7 +197,7 @@ def main():
         f"lowrank={args.lowrank_norm} tf32={args.tf32} act={args.act} "
         f"tau={args.tau}->{tau_final} wd0={wd0:.3e} ({args.wd_total}/N) "
         f"step={args.step_sched} la=({args.layer_alpha_mode},{args.layer_alpha_p},{args.layer_alpha_clip}) "
-        f"proj={args.proj_every}/{args.proj_mode}",
+        f"proj={args.proj_every}/{args.proj_mode} hac={args.head_alpha_cap} hpf={hp_val:.5f}",
         flush=True,
     )
 
