@@ -26,6 +26,7 @@ def build_resnet18(
     num_classes: int,
     gain: float = 0.1,
     bn_gain: float = -1.0,
+    head_gain: float = -1.0,
     act: str = "mixture_relu",
     head: str = "cfsoftmax",
     layout: str = "s1sp",
@@ -35,6 +36,7 @@ def build_resnet18(
     pytagi.manual_seed(seed)
     act_cls = ACTS[act]
     bg = gain if bn_gain < 0 else bn_gain
+    hg = gain if head_gain < 0 else head_gain
     is_std = (layout == "std")
     if layout not in ("s1sp", "std"):
         raise ValueError(f"Unknown layout: {layout}")
@@ -95,7 +97,7 @@ def build_resnet18(
 
     tail = [
         AvgPool2d(pool_k),
-        Linear(512, num_classes, gain_weight=gain, gain_bias=gain),
+        Linear(512, num_classes, gain_weight=hg, gain_bias=hg),
     ]
     if head == "cfsoftmax":
         tail.append(ClosedFormSoftmax())

@@ -116,6 +116,7 @@ def main():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--gain", type=float, default=0.1)
     p.add_argument("--bn_gain", type=float, default=-1.0)
+    p.add_argument("--head_gain", type=float, default=-1.0)
     p.add_argument("--layout", type=str, default="s1sp", choices=["s1sp", "std"])
     p.add_argument("--act", type=str, default="mixture_relu", choices=["mixture_relu", "relu"])
     p.add_argument("--lowrank_norm", type=int, default=1)
@@ -148,6 +149,7 @@ def main():
     p.add_argument("--recal_batches", type=int, default=50)
     p.add_argument("--avg_eval_every", type=int, default=10)
     p.add_argument("--save_every", type=int, default=0)
+    p.add_argument("--log_every", type=int, default=0, help="Print intra-epoch progress every N batches (0=off)")
     p.add_argument("--resume", type=str, default="", help="Checkpoint .bin path to resume from")
     args = p.parse_args()
 
@@ -166,7 +168,7 @@ def main():
 
     net = build_resnet18(
         args.dataset, num_classes=num_classes, gain=args.gain,
-        bn_gain=args.bn_gain, act=args.act, head="cfsoftmax",
+        bn_gain=args.bn_gain, head_gain=args.head_gain, act=args.act, head="cfsoftmax",
         layout=args.layout, seed=args.seed,
     )
     net.to_device("cuda")
@@ -235,6 +237,18 @@ def main():
 
             if args.proj_every > 0 and (gstep % args.proj_every == 0):
                 net.capfree_norm_project(args.proj_mode)
+
+            if args.log_every > 0 and (len(tr_errs) % args.log_every == 0):
+                k_it = len(tr_errs)
+                w_n = min(args.log_every, k_it)
+                dt_it = (time.time() - t0) / k_it
+                print(
+                    f"[{args.tag}]   ep {epoch + 1:3d} it {k_it:5d}/{steps_per_epoch} "
+                    f"tr_err {100*float(np.mean(tr_errs[-w_n:])):5.2f}% ce {float(np.mean(tr_ces[-w_n:])):.3f} "
+                    f"a {float(np.median(alphas[-w_n:])):.3f} sc {float(net.capfree_step_scale):.2f} "
+                    f"la [{la_wmin:.2f},{la_wmax:.2f}] {dt_it:.3f}s/it",
+                    flush=True,
+                )
 
             need_ema = ema_avg is not None and (gstep % args.ema_every == 0)
             need_swa = swa_avg is not None and (frac >= args.swa_start) and (gstep % args.swa_every == 0)
