@@ -1432,43 +1432,64 @@ LayerType ClosedFormSoftmax::get_layer_type() const
 
 void ClosedFormSoftmax::forward(BaseHiddenStates &input_states,
                                 BaseHiddenStates &output_states,
-                                BaseTempStates &temp_states)
-/*
- */
-{
-    int batch_size = input_states.block_size;
-    int hidden_size = input_states.actual_size;
-    int effective_batch = batch_size * input_states.seq_len;
-    if (this->batch_size_ != effective_batch) {
-        this->batch_size_ = effective_batch;
-        this->mu_e_sum.resize(effective_batch, 0.0f);
-        this->var_e_sum.resize(effective_batch, 0.0f);
-        this->cov_z_log_e_sum.resize(effective_batch * hidden_size, 0.0f);
-        this->mu_log_e_sum.resize(effective_batch, 0.0f);
-        this->var_log_e_sum.resize(effective_batch, 0.0f);
-        this->cov_log_a_z.resize(effective_batch * hidden_size, 0.0f);
-        this->mu_log_a.resize(effective_batch * hidden_size, 0.0f);
-        this->var_log_a.resize(effective_batch * hidden_size, 0.0f);
+                                BaseTempStates & /*temp_states*/) {
+    int hidden_size = static_cast<int>(input_states.actual_size);
+    int effective_batch =
+        static_cast<int>(input_states.block_size * input_states.seq_len);
+
+    for (int row = 0; row < effective_batch; ++row) {
+        size_t base = static_cast<size_t>(row) * hidden_size;
+        double c_max = -1e300;
+        for (int j = 0; j < hidden_size; ++j) {
+            double vz = std::min(
+                std::max(static_cast<double>(input_states.var_a[base + j]), 0.0),
+                20.0);
+            double v = static_cast<double>(input_states.mu_a[base + j]) + 0.5 * vz;
+            if (v > c_max) c_max = v;
+        }
+        double sum_mu = 0.0, sum_var = 0.0;
+        for (int j = 0; j < hidden_size; ++j) {
+            double vz = std::min(
+                std::max(static_cast<double>(input_states.var_a[base + j]), 0.0),
+                20.0);
+            double me =
+                std::exp(static_cast<double>(input_states.mu_a[base + j]) +
+                         0.5 * vz - c_max);
+            sum_mu += me;
+            sum_var += me * me * std::expm1(vz);
+        }
+        double var_ls = std::log1p(sum_var / (sum_mu * sum_mu));
+        double mu_ls = std::log(sum_mu) - 0.5 * var_ls;
+
+        double norm = 0.0;
+        for (int j = 0; j < hidden_size; ++j) {
+            double vz = std::min(
+                std::max(static_cast<double>(input_states.var_a[base + j]), 0.0),
+                20.0);
+            double mz = static_cast<double>(input_states.mu_a[base + j]);
+            double me = std::exp(mz + 0.5 * vz - c_max);
+            double cov_z_ls = std::log1p((me / sum_mu) * std::expm1(vz));
+            double mu_la = (mz - c_max) - mu_ls;
+            double var_la = std::max(vz + var_ls - 2.0 * cov_z_ls, 0.0);
+            double ma = std::exp(mu_la + 0.5 * var_la);
+            output_states.mu_a[base + j] = static_cast<float>(ma);
+            output_states.var_a[base + j] =
+                static_cast<float>(std::expm1(var_la));
+            norm += ma;
+        }
+        double inv_norm = 1.0 / norm;
+        for (int j = 0; j < hidden_size; ++j) {
+            double p = static_cast<double>(output_states.mu_a[base + j]) * inv_norm;
+            double va = static_cast<double>(output_states.var_a[base + j]) * p * p;
+            output_states.mu_a[base + j] = static_cast<float>(p);
+            output_states.var_a[base + j] =
+                static_cast<float>(std::min(va, p * (1.0 - p)));
+            output_states.jcb[base + j] = static_cast<float>(p * (1.0 - p));
+        }
     }
-
-    compute_mean_var_exp_sum(input_states.mu_a, input_states.var_a, hidden_size,
-                             effective_batch, this->mu_e_sum, this->var_e_sum);
-    to_log(this->mu_e_sum, this->var_e_sum, 1, effective_batch,
-           this->mu_log_e_sum, this->var_log_e_sum);
-
-    compute_mean_var_log_a(
-        input_states.mu_a, input_states.var_a, this->mu_log_e_sum,
-        this->var_log_e_sum, this->mu_e_sum, this->var_e_sum, hidden_size,
-        effective_batch, this->mu_log_a, this->var_log_a, this->cov_log_a_z);
-
-    compute_cfsoftmax_mean_var(this->mu_log_a, this->var_log_a,
-                               this->cov_log_a_z, input_states.var_a,
-                               hidden_size, effective_batch, output_states.mu_a,
-                               output_states.var_a, output_states.jcb);
 
     this->input_size = input_states.actual_size;
     this->output_size = input_states.actual_size;
-
     output_states.width = this->out_width;
     output_states.height = this->out_height;
     output_states.depth = this->out_channels;

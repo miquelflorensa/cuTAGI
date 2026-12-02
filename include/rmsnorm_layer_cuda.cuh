@@ -40,6 +40,9 @@ class RMSNormCuda : public BaseLayerCuda {
                   BaseTempStates &temp_states,
                   bool state_udapte = true) override;
 
+    bool lowrank_cov = false;
+    void set_lowrank_cov(bool on) override { this->lowrank_cov = on; }
+
     std::unique_ptr<BaseLayer> to_host() override;
 
    protected:

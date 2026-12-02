@@ -460,6 +460,116 @@ void LayerNormCuda::forward(BaseHiddenStates &input_states,
     }
 }
 
+namespace {
+constexpr int LN_LOWRANK_THREADS = 256;
+
+__device__ __forceinline__ double ln_warp_sum_d(double v) {
+    for (int off = 16; off > 0; off >>= 1)
+        v += __shfl_down_sync(0xffffffff, v, off);
+    return v;
+}
+
+// Exact diagonal-plus-rank-2 cross-covariance backward for LayerNorm (1 block / row).
+__global__ void layernorm_bwd_lowrank_cov_cuda(
+    const float *__restrict__ mu_w, const float *__restrict__ bwd_cov_norm,
+    const float *__restrict__ mu_a, const float *__restrict__ mu_hat,
+    const float *__restrict__ var_hat, const float *__restrict__ delta_mu_out,
+    const float *__restrict__ delta_var_out, float epsilon, int ni,
+    float *__restrict__ delta_mu, float *__restrict__ delta_var) {
+    __shared__ double smem[5][LN_LOWRANK_THREADS / 32];
+    __shared__ double s_dbar, s_gbar, s_s11, s_s12, s_s22;
+
+    int row = blockIdx.x;
+    size_t base = static_cast<size_t>(row) * ni;
+    double mh = static_cast<double>(mu_hat[row]);
+    double v = static_cast<double>(var_hat[row]) + static_cast<double>(epsilon);
+    double inv_v = 1.0 / v;
+    double inv_sqrt_v = sqrt(inv_v);
+    double inv_D = 1.0 / static_cast<double>(ni);
+    double inv_Dv = 1.0 / (static_cast<double>(max(ni - 1, 1)) * v);
+
+    double l_d = 0.0, l_g = 0.0, l_s11 = 0.0, l_s12 = 0.0, l_s22 = 0.0;
+    for (int i = threadIdx.x; i < ni; i += LN_LOWRANK_THREADS) {
+        size_t idx = base + i;
+        double x = static_cast<double>(mu_a[idx]) - mh;
+        double g = static_cast<double>(mu_w[i]);
+        double td = g * static_cast<double>(delta_mu_out[idx]);
+        double dv = static_cast<double>(delta_var_out[idx]);
+        double a1 = g * inv_D * inv_sqrt_v;
+        double a2 = g * x * inv_Dv * inv_sqrt_v;
+        l_d += td;
+        l_g += x * td;
+        l_s11 += a1 * a1 * dv;
+        l_s12 += a1 * a2 * dv;
+        l_s22 += a2 * a2 * dv;
+    }
+
+    l_d = ln_warp_sum_d(l_d);
+    l_g = ln_warp_sum_d(l_g);
+    l_s11 = ln_warp_sum_d(l_s11);
+    l_s12 = ln_warp_sum_d(l_s12);
+    l_s22 = ln_warp_sum_d(l_s22);
+
+    int warp = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    constexpr int NW = LN_LOWRANK_THREADS / 32;
+    if (lane == 0) {
+        smem[0][warp] = l_d;
+        smem[1][warp] = l_g;
+        smem[2][warp] = l_s11;
+        smem[3][warp] = l_s12;
+        smem[4][warp] = l_s22;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        double v0 = lane < NW ? smem[0][lane] : 0.0;
+        double v1 = lane < NW ? smem[1][lane] : 0.0;
+        double v2 = lane < NW ? smem[2][lane] : 0.0;
+        double v3 = lane < NW ? smem[3][lane] : 0.0;
+        double v4 = lane < NW ? smem[4][lane] : 0.0;
+        v0 = ln_warp_sum_d(v0);
+        v1 = ln_warp_sum_d(v1);
+        v2 = ln_warp_sum_d(v2);
+        v3 = ln_warp_sum_d(v3);
+        v4 = ln_warp_sum_d(v4);
+        if (lane == 0) {
+            s_dbar = v0 * inv_D;
+            s_gbar = v1 * inv_Dv;
+            s_s11 = v2;
+            s_s12 = v3;
+            s_s22 = v4;
+        }
+    }
+    __syncthreads();
+
+    double dbar = s_dbar, gbar = s_gbar;
+    double s11 = s_s11, s12 = s_s12, s22 = s_s22;
+    for (int j = threadIdx.x; j < ni; j += LN_LOWRANK_THREADS) {
+        size_t idx = base + j;
+        double x = static_cast<double>(mu_a[idx]) - mh;
+        double g = static_cast<double>(mu_w[j]);
+        double c_j = (bwd_cov_norm != nullptr)
+                         ? static_cast<double>(bwd_cov_norm[idx])
+                         : 1.0;
+        double td = g * static_cast<double>(delta_mu_out[idx]);
+        double dv = static_cast<double>(delta_var_out[idx]);
+
+        delta_mu[idx] =
+            static_cast<float>(c_j * inv_sqrt_v * (td - dbar - x * gbar));
+
+        double d_j = g * inv_sqrt_v;
+        double a1 = d_j * inv_D;
+        double a2 = d_j * x * inv_Dv;
+        double k_jj = d_j - a1 - a2 * x;
+        double off = (s11 - a1 * a1 * dv) +
+                     2.0 * x * (s12 - a1 * a2 * dv) +
+                     x * x * (s22 - a2 * a2 * dv);
+        delta_var[idx] =
+            static_cast<float>(c_j * c_j * (k_jj * k_jj * dv + off));
+    }
+}
+}  // namespace
+
 void LayerNormCuda::backward(BaseDeltaStates &input_delta_states,
                              BaseDeltaStates &output_delta_states,
                              BaseTempStates &temp_states, bool state_udapte)
@@ -487,13 +597,26 @@ void LayerNormCuda::backward(BaseDeltaStates &input_delta_states,
 
     if (state_udapte) {
         if (this->normalized_shape.size() == 1) {
-            layernorm_bwd_delta_z_cuda<<<grid_size, block_dim>>>(
-                this->d_mu_w, cu_next_bwd_states->d_jcb, this->d_var_ra,
-                cu_input_delta_states->d_delta_mu,
-                cu_input_delta_states->d_delta_var, this->epsilon,
-                this->input_size, effective_batch,
-                cu_output_delta_states->d_delta_mu,
-                cu_output_delta_states->d_delta_var);
+            if (this->lowrank_cov) {
+                layernorm_bwd_lowrank_cov_cuda<<<effective_batch,
+                                                 LN_LOWRANK_THREADS>>>(
+                    this->d_mu_w, cu_next_bwd_states->d_jcb,
+                    cu_next_bwd_states->d_mu_a, this->d_mu_ra, this->d_var_ra,
+                    cu_input_delta_states->d_delta_mu,
+                    cu_input_delta_states->d_delta_var, this->epsilon,
+                    static_cast<int>(this->input_size),
+                    cu_output_delta_states->d_delta_mu,
+                    cu_output_delta_states->d_delta_var);
+            } else {
+                layernorm_bwd_delta_z_cuda<<<grid_size, block_dim>>>(
+                    this->d_mu_w, cu_next_bwd_states->d_jcb, this->d_var_ra,
+                    cu_input_delta_states->d_delta_mu,
+                    cu_input_delta_states->d_delta_var, this->epsilon,
+                    this->input_size, effective_batch,
+                    cu_output_delta_states->d_delta_mu,
+                    cu_output_delta_states->d_delta_var);
+            }
+            cu_output_delta_states->seq_len = seq_len;
         } else {
             int wihi = this->in_height * this->in_width;
 

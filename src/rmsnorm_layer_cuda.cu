@@ -107,11 +107,21 @@ void RMSNormCuda::backward(BaseDeltaStates &input_delta_states,
     int ni = this->input_size;
 
     if (state_udapte) {
-        rmsnorm_bwd_delta_z_cuda<<<num_blocks(effective_batch * ni),
-                                   NUM_THREADS>>>(
-            this->d_mu_w, d_rms_ra, cu_in_delta->d_delta_mu,
-            cu_in_delta->d_delta_var, this->epsilon, ni, effective_batch,
-            cu_out_delta->d_delta_mu, cu_out_delta->d_delta_var);
+        if (this->lowrank_cov && cu_bwd != nullptr &&
+            cu_bwd->d_mu_a != nullptr) {
+            rmsnorm_bwd_lowrank_cov_cuda<<<effective_batch,
+                                           RMSNORM_STAT_THREADS>>>(
+                this->d_mu_w, cu_bwd->d_mu_a, cu_bwd->d_jcb, d_rms_ra,
+                cu_in_delta->d_delta_mu, cu_in_delta->d_delta_var,
+                this->epsilon, ni, cu_out_delta->d_delta_mu,
+                cu_out_delta->d_delta_var);
+        } else {
+            rmsnorm_bwd_delta_z_cuda<<<num_blocks(effective_batch * ni),
+                                       NUM_THREADS>>>(
+                this->d_mu_w, d_rms_ra, cu_in_delta->d_delta_mu,
+                cu_in_delta->d_delta_var, this->epsilon, ni, effective_batch,
+                cu_out_delta->d_delta_mu, cu_out_delta->d_delta_var);
+        }
         cu_out_delta->seq_len = seq_len;
     }
     if (this->param_update) {

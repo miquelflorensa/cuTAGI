@@ -322,6 +322,36 @@ void BaseOutputUpdater::update_output_delta_z_heteros(
         start_chunk, end_chunk, delta_states.delta_mu, delta_states.delta_var);
 }
 
+void BaseOutputUpdater::update_output_delta_z_categorical(
+    BaseHiddenStates& output_states, BaseHiddenStates& pre_softmax_states,
+    const std::vector<int>& labels, BaseDeltaStates& delta_states, float tau) {
+    const int num_tokens =
+        static_cast<int>(output_states.block_size * output_states.seq_len);
+    const int num_classes = static_cast<int>(output_states.actual_size);
+    const double tau_d = std::max(static_cast<double>(tau), 1e-12);
+    delta_states.reset_zeros();
+
+    for (int row = 0; row < num_tokens; ++row) {
+        const int lbl = (row < static_cast<int>(labels.size())) ? labels[row] : -1;
+        const size_t base = static_cast<size_t>(row) * num_classes;
+        if (lbl < 0 || lbl >= num_classes) {
+            continue;
+        }
+        for (int col = 0; col < num_classes; ++col) {
+            const size_t idx = base + col;
+            const double y = (col == lbl) ? 1.0 : 0.0;
+            const double p = std::min(
+                std::max(static_cast<double>(output_states.mu_a[idx]), 0.0), 1.0);
+            const double vz =
+                std::max(static_cast<double>(pre_softmax_states.var_a[idx]), 0.0);
+            const double h = p * (1.0 - p) / tau_d;
+            const double denom = 1.0 + vz * h;
+            delta_states.delta_mu[idx] = static_cast<float>((y - p) / denom);
+            delta_states.delta_var[idx] = static_cast<float>(-h / denom);
+        }
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // Output Updater
 ////////////////////////////////////////////////////////////////////////////////
@@ -412,4 +442,14 @@ void OutputUpdater::update_heteros(BaseHiddenStates& output_states,
     match_token_shape(output_states, delta_states);
     this->updater->update_output_delta_z_heteros(output_states, *this->obs,
                                                  delta_states);
+}
+
+void OutputUpdater::update_categorical(BaseHiddenStates& output_states,
+                                       BaseHiddenStates& pre_softmax_states,
+                                       const std::vector<int>& labels,
+                                       BaseDeltaStates& delta_states,
+                                       float tau) {
+    match_token_shape(output_states, delta_states);
+    this->updater->update_output_delta_z_categorical(
+        output_states, pre_softmax_states, labels, delta_states, tau);
 }

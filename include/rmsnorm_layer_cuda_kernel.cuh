@@ -130,3 +130,83 @@ __global__ void rmsnorm_bwd_delta_w_cuda(const float *partial_mu,
     delta_mu_w[col] = sum_mu * var_w[col];
     delta_var_w[col] = sum_var * var_w[col] * var_w[col];
 }
+
+__device__ __forceinline__ double rmsnorm_warp_sum_d(double value) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        value += __shfl_down_sync(0xffffffff, value, offset);
+    }
+    return value;
+}
+
+// Exact diagonal-plus-rank-1 cross-covariance backward for RMSNorm (1 block / row).
+__global__ void rmsnorm_bwd_lowrank_cov_cuda(
+    const float *__restrict__ mu_w, const float *__restrict__ mu_a,
+    const float *__restrict__ bwd_cov_norm, const float *__restrict__ rms_ra,
+    const float *__restrict__ delta_mu_out,
+    const float *__restrict__ delta_var_out, float epsilon, int ni,
+    float *__restrict__ delta_mu, float *__restrict__ delta_var) {
+    __shared__ double warp_g[RMSNORM_STAT_THREADS / 32];
+    __shared__ double warp_s[RMSNORM_STAT_THREADS / 32];
+    __shared__ double s_gbar, s_sbar;
+
+    int row = blockIdx.x;
+    size_t row_off = static_cast<size_t>(row) * ni;
+    double v = static_cast<double>(rms_ra[row]) + static_cast<double>(epsilon);
+    double inv_rms = rsqrt(v);
+    double inv_ni_v = 1.0 / (static_cast<double>(ni) * v);
+
+    double g_sum = 0.0, s_sum = 0.0;
+    for (int col = threadIdx.x; col < ni; col += RMSNORM_STAT_THREADS) {
+        size_t idx = row_off + col;
+        double ma = static_cast<double>(mu_a[idx]);
+        double mw = static_cast<double>(mu_w[col]);
+        double dmu_o = static_cast<double>(delta_mu_out[idx]);
+        double dvar_o = static_cast<double>(delta_var_out[idx]);
+        double w_ma = mw * ma;
+        g_sum += w_ma * dmu_o;
+        s_sum += w_ma * w_ma * dvar_o;
+    }
+
+    g_sum = rmsnorm_warp_sum_d(g_sum);
+    s_sum = rmsnorm_warp_sum_d(s_sum);
+    int warp = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    if (lane == 0) {
+        warp_g[warp] = g_sum;
+        warp_s[warp] = s_sum;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        constexpr int NW = RMSNORM_STAT_THREADS / 32;
+        double g = lane < NW ? warp_g[lane] : 0.0;
+        double ss = lane < NW ? warp_s[lane] : 0.0;
+        g = rmsnorm_warp_sum_d(g);
+        ss = rmsnorm_warp_sum_d(ss);
+        if (lane == 0) {
+            s_gbar = g * inv_ni_v;
+            s_sbar = ss * inv_ni_v * inv_ni_v / v;
+        }
+    }
+    __syncthreads();
+
+    double g_bar = s_gbar;
+    double s_bar = s_sbar;
+    for (int col = threadIdx.x; col < ni; col += RMSNORM_STAT_THREADS) {
+        size_t idx = row_off + col;
+        double c_i = (bwd_cov_norm != nullptr)
+                         ? static_cast<double>(bwd_cov_norm[idx])
+                         : 1.0;
+        double ma = static_cast<double>(mu_a[idx]);
+        double mw = static_cast<double>(mu_w[col]);
+        double dmu_o = static_cast<double>(delta_mu_out[idx]);
+        double dvar_o = static_cast<double>(delta_var_out[idx]);
+        double d_i = mw * inv_rms;
+        double a_i = d_i * ma * inv_ni_v;
+        double k_ii = d_i - a_i * ma;
+        delta_mu[idx] =
+            static_cast<float>(c_i * inv_rms * (mw * dmu_o - ma * g_bar));
+        delta_var[idx] = static_cast<float>(
+            c_i * c_i *
+            (k_ii * k_ii * dvar_o + ma * ma * (s_bar - a_i * a_i * dvar_o)));
+    }
+}

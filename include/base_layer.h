@@ -139,6 +139,13 @@ class BaseLayer {
     // layers without one ignore it.
     virtual void set_tf32(bool on);
 
+    // Enable exact diagonal-plus-low-rank cross-covariance backward for
+    // normalization layers and attention softmax.
+    virtual void set_lowrank_cov(bool /*on*/) {}
+
+    // Enable shifted ClosedFormSoftmax inside MultiheadAttention.
+    virtual void set_attn_cfsoftmax(bool /*on*/) {}
+
     virtual void compute_input_output_size(const InitArgs &args);
 
     virtual void train();

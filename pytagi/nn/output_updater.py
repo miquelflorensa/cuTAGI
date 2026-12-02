@@ -71,6 +71,32 @@ class OutputUpdater:
             output_states, mu_obs, var_obs, selected_idx, delta_states
         )
 
+    def update_categorical(
+        self,
+        output_states: BaseHiddenStates,
+        pre_softmax_states: BaseHiddenStates,
+        labels: np.ndarray,
+        delta_states: BaseDeltaStates,
+        tau: float = 1.0,
+    ):
+        """Computes logit-space conditioning deltas under a Categorical
+        observation model (using shifted ClosedFormSoftmax probabilities and
+        pre-softmax logit variances).
+
+        Supports both image classification ``(B,)`` and sequence next-token
+        prediction ``(B * T,)``; labels outside ``[0, C)`` (e.g. ``-100``) are
+        masked to zero.
+
+        :param output_states: Post-softmax output states (``net.output_z_buffer``).
+        :param pre_softmax_states: Pre-softmax logit states (``net.input_z_buffer``).
+        :param labels: Integer class indices of length ``batch_size * seq_len``.
+        :param delta_states: Destination delta states (``net.input_delta_z_buffer``).
+        :param tau: Likelihood temperature (default ``1.0``, untempered).
+        """
+        self._cpp_backend.update_categorical(
+            output_states, pre_softmax_states, labels, delta_states, tau
+        )
+
     def update_heteros(
         self,
         output_states: BaseHiddenStates,

@@ -11,6 +11,9 @@ class BatchNorm2dCuda : public BaseLayerCuda {
     int num_features;
     std::vector<float> mu_ra, var_ra, mu_norm_batch, var_norm_batch;
     float *d_mu_ra, *d_var_ra, *d_mu_norm_batch, *d_var_norm_batch;
+    float *d_lowrank_stats = nullptr;
+    bool lowrank_cov = false;
+    void set_lowrank_cov(bool on) override { this->lowrank_cov = on; }
     float epsilon;
     float momentum;
     float gain_w, gain_b;

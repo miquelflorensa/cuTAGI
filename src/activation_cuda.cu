@@ -1505,69 +1505,138 @@ LayerType ClosedFormSoftmaxCuda::get_layer_type() const
     return LayerType::Activation;
 }
 
+namespace {
+constexpr int CFSM_THREADS = 256;
+
+__device__ __forceinline__ double cfsm_warp_sum_d(double v) {
+    for (int off = 16; off > 0; off >>= 1)
+        v += __shfl_down_sync(0xffffffff, v, off);
+    return v;
+}
+
+__device__ __forceinline__ double cfsm_warp_max_d(double v) {
+    for (int off = 16; off > 0; off >>= 1)
+        v = fmax(v, __shfl_down_sync(0xffffffff, v, off));
+    return v;
+}
+
+// Single-block fused overflow-free shifted ClosedFormSoftmax (1 block / row).
+__global__ void cfsoftmax_shifted_block_cuda(
+    const float *__restrict__ mu_z, const float *__restrict__ var_z,
+    int hidden_size, float *__restrict__ mu_a, float *__restrict__ var_a,
+    float *__restrict__ cov_norm_a) {
+    __shared__ double s_w1[CFSM_THREADS / 32];
+    __shared__ double s_w2[CFSM_THREADS / 32];
+    __shared__ double s_cmax, s_sum_mu, s_mu_ls, s_var_ls, s_norm;
+
+    int row = blockIdx.x;
+    size_t base = static_cast<size_t>(row) * hidden_size;
+    int warp = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    constexpr int NW = CFSM_THREADS / 32;
+
+    double l_max = -1e300;
+    for (int j = threadIdx.x; j < hidden_size; j += CFSM_THREADS) {
+        double vz = fmin(fmax(static_cast<double>(var_z[base + j]), 0.0), 20.0);
+        double v = static_cast<double>(mu_z[base + j]) + 0.5 * vz;
+        if (v > l_max) l_max = v;
+    }
+    l_max = cfsm_warp_max_d(l_max);
+    if (lane == 0) s_w1[warp] = l_max;
+    __syncthreads();
+    if (warp == 0) {
+        double m = (lane < NW) ? s_w1[lane] : -1e300;
+        m = cfsm_warp_max_d(m);
+        if (lane == 0) s_cmax = m;
+    }
+    __syncthreads();
+    double c_max = s_cmax;
+
+    double l_sm = 0.0, l_sv = 0.0;
+    for (int j = threadIdx.x; j < hidden_size; j += CFSM_THREADS) {
+        double vz = fmin(fmax(static_cast<double>(var_z[base + j]), 0.0), 20.0);
+        double me = exp(static_cast<double>(mu_z[base + j]) + 0.5 * vz - c_max);
+        l_sm += me;
+        l_sv += me * me * expm1(vz);
+    }
+    l_sm = cfsm_warp_sum_d(l_sm);
+    l_sv = cfsm_warp_sum_d(l_sv);
+    if (lane == 0) {
+        s_w1[warp] = l_sm;
+        s_w2[warp] = l_sv;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        double sm = (lane < NW) ? s_w1[lane] : 0.0;
+        double sv = (lane < NW) ? s_w2[lane] : 0.0;
+        sm = cfsm_warp_sum_d(sm);
+        sv = cfsm_warp_sum_d(sv);
+        if (lane == 0) {
+            s_sum_mu = sm;
+            double vls = log1p(sv / (sm * sm));
+            s_var_ls = vls;
+            s_mu_ls = log(sm) - 0.5 * vls;
+        }
+    }
+    __syncthreads();
+
+    double sum_mu = s_sum_mu;
+    double var_ls = s_var_ls;
+    double mu_ls = s_mu_ls;
+    double l_norm = 0.0;
+    for (int j = threadIdx.x; j < hidden_size; j += CFSM_THREADS) {
+        double vz = fmin(fmax(static_cast<double>(var_z[base + j]), 0.0), 20.0);
+        double mz = static_cast<double>(mu_z[base + j]);
+        double me = exp(mz + 0.5 * vz - c_max);
+        double cov_z_ls = log1p((me / sum_mu) * expm1(vz));
+        double mu_la = (mz - c_max) - mu_ls;
+        double var_la = fmax(vz + var_ls - 2.0 * cov_z_ls, 0.0);
+        double ma = exp(mu_la + 0.5 * var_la);
+        mu_a[base + j] = static_cast<float>(ma);
+        var_a[base + j] = static_cast<float>(expm1(var_la));
+        l_norm += ma;
+    }
+    l_norm = cfsm_warp_sum_d(l_norm);
+    if (lane == 0) s_w1[warp] = l_norm;
+    __syncthreads();
+    if (warp == 0) {
+        double nm = (lane < NW) ? s_w1[lane] : 0.0;
+        nm = cfsm_warp_sum_d(nm);
+        if (lane == 0) s_norm = nm;
+    }
+    __syncthreads();
+
+    double inv_norm = 1.0 / s_norm;
+    for (int j = threadIdx.x; j < hidden_size; j += CFSM_THREADS) {
+        double p = static_cast<double>(mu_a[base + j]) * inv_norm;
+        double va = static_cast<double>(var_a[base + j]) * p * p;
+        mu_a[base + j] = static_cast<float>(p);
+        var_a[base + j] = static_cast<float>(fmin(va, p * (1.0 - p)));
+        cov_norm_a[base + j] = static_cast<float>(p * (1.0 - p));
+    }
+}
+}  // namespace
+
 void ClosedFormSoftmaxCuda::forward(BaseHiddenStates &input_states,
                                     BaseHiddenStates &output_states,
-                                    BaseTempStates &temp_states)
-/*
- */
-{
-    HiddenStateCuda *cu_input_states =
-        dynamic_cast<HiddenStateCuda *>(&input_states);
-    HiddenStateCuda *cu_output_states =
-        dynamic_cast<HiddenStateCuda *>(&output_states);
+                                    BaseTempStates & /*temp_states*/) {
+    auto *cu_in = dynamic_cast<HiddenStateCuda *>(&input_states);
+    auto *cu_out = dynamic_cast<HiddenStateCuda *>(&output_states);
 
     int effective_batch = input_states.block_size * input_states.seq_len;
     int hidden_size = input_states.actual_size;
-    if (this->batch_size_ != effective_batch) {
-        this->batch_size_ = effective_batch;
-        this->deallocate_memory();
-        this->allocate_memory(hidden_size, effective_batch);
+
+    cfsoftmax_shifted_block_cuda<<<effective_batch, CFSM_THREADS>>>(
+        cu_in->d_mu_a, cu_in->d_var_a, hidden_size, cu_out->d_mu_a,
+        cu_out->d_var_a, cu_out->d_jcb);
+
+    if (this->input_size != static_cast<size_t>(hidden_size)) {
+        this->input_size = hidden_size;
+        this->output_size = hidden_size;
     }
-    constexpr int THREADS = 256;
-    unsigned int blocks = (effective_batch + THREADS - 1) / THREADS;
-
-    // Compute mean and variance of softmax's denominator sum[exp(z)]
-    compute_mean_var_exp_sum_cuda<<<blocks, THREADS>>>(
-        cu_input_states->d_mu_a, cu_input_states->d_var_a, hidden_size,
-        effective_batch, this->d_mu_e_sum, this->d_var_e_sum);
-
-    // Transform to log space
-    dim3 dim_grid_log(1, blocks);
-    dim3 dim_block_log(1, THREADS);
-    to_log_cuda<<<dim_grid_log, dim_block_log>>>(
-        this->d_mu_e_sum, this->d_var_e_sum, 1, effective_batch,
-        this->d_mu_log_e_sum, this->d_var_log_e_sum);
-
-    // Compute mean and variance of log[softmax(z)]
-    constexpr int THREADS_BATCH = 16;
-    constexpr int THREADS_HIDDEN = 16;
-    const int batch_blocks =
-        (effective_batch + THREADS_BATCH - 1) / THREADS_BATCH;
-    const int hidden_blocks =
-        (hidden_size + THREADS_HIDDEN - 1) / THREADS_HIDDEN;
-    dim3 dim_grid_a(hidden_blocks, batch_blocks);
-    dim3 dim_block_a(THREADS_HIDDEN, THREADS_BATCH);
-    compute_mean_var_log_a_cuda<<<dim_grid_a, dim_block_a>>>(
-        cu_input_states->d_mu_a, cu_input_states->d_var_a, this->d_mu_log_e_sum,
-        this->d_var_log_e_sum, this->d_mu_e_sum, this->d_var_e_sum, hidden_size,
-        effective_batch, this->d_mu_log_a, this->d_var_log_a,
-        this->d_cov_log_a_z);
-
-    // Compute mean and variance of softmax(z)
-    compute_cfsoftmax_mean_var_cuda<<<dim_grid_a, dim_block_a>>>(
-        this->d_mu_log_a, this->d_var_log_a, this->d_cov_log_a_z,
-        cu_input_states->d_var_a, hidden_size, effective_batch,
-        cu_output_states->d_mu_a, cu_output_states->d_var_a,
-        cu_output_states->d_jcb);
-
-    if (this->input_size != input_states.actual_size) {
-        this->input_size = input_states.actual_size;
-        this->output_size = input_states.actual_size;
-    }
-
-    cu_output_states->block_size = cu_input_states->block_size;
-    cu_output_states->actual_size = cu_input_states->actual_size;
-    cu_output_states->seq_len = cu_input_states->seq_len;
+    cu_out->block_size = cu_in->block_size;
+    cu_out->seq_len = cu_in->seq_len;
+    cu_out->actual_size = cu_in->actual_size;
 }
 
 std::unique_ptr<BaseLayer> ClosedFormSoftmaxCuda::to_host()

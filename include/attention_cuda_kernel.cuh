@@ -365,7 +365,7 @@ __global__ void mha_delta_query_kernel(
     for (int key_timestep_idx = 0; key_timestep_idx < timestep;
          key_timestep_idx++) {
         float mk = mu_k[k_base + key_timestep_idx * head_dim + dim_idx];
-        float jc = jcb_mqk[s_base + key_timestep_idx];
+        float jc = (jcb_mqk != nullptr) ? jcb_mqk[s_base + key_timestep_idx] : 1.0f;
         sum_mu += mk * delta_mu_s[s_base + key_timestep_idx] * jc;
         sum_var += mk * mk * delta_var_s[s_base + key_timestep_idx] * jc * jc;
     }
@@ -397,7 +397,7 @@ __global__ void mha_delta_key_kernel(const float *mu_q, const float *delta_mu_s,
          query_timestep_idx++) {
         float mq = mu_q[q_base + query_timestep_idx * head_dim + dim_idx];
         int s_idx = s_base + query_timestep_idx * timestep + key_timestep_idx;
-        float jc = jcb_mqk[s_idx];
+        float jc = (jcb_mqk != nullptr) ? jcb_mqk[s_idx] : 1.0f;
         sum_mu += mq * delta_mu_s[s_idx] * jc;
         sum_var += mq * mq * delta_var_s[s_idx] * jc * jc;
     }
@@ -474,4 +474,189 @@ __global__ void rope_backward_kernel(
         dvar_y1 * cos_val * cos_val + dvar_y2 * sin_val * sin_val;
     delta_var_out[in_idx + 1] =
         dvar_y1 * sin_val * sin_val + dvar_y2 * cos_val * cos_val;
+}
+
+constexpr int ATTN_SOFTMAX_THREADS = 128;
+
+__device__ __forceinline__ double attn_warp_sum_d(double v) {
+    for (int offset = 16; offset > 0; offset >>= 1)
+        v += __shfl_down_sync(0xffffffff, v, offset);
+    return v;
+}
+
+__device__ __forceinline__ double attn_warp_max_d(double v) {
+    for (int offset = 16; offset > 0; offset >>= 1)
+        v = fmax(v, __shfl_down_sync(0xffffffff, v, offset));
+    return v;
+}
+
+// Overflow-free shifted ClosedFormSoftmax for attention rows (1 block / row).
+__global__ void attn_cfsoftmax_fwd_cuda(const float *mu_qk, const float *var_qk,
+                                        int timestep, bool use_causal_mask,
+                                        float *mu_att, float *var_att,
+                                        float *cov_norm_att) {
+    __shared__ double warp_buf[ATTN_SOFTMAX_THREADS / 32];
+    __shared__ double warp_buf2[ATTN_SOFTMAX_THREADS / 32];
+    __shared__ double s_cmax, s_sum_mu, s_mu_ls, s_var_ls, s_norm;
+
+    int row = blockIdx.x;
+    int query_t = row % timestep;
+    int k_end = use_causal_mask ? (query_t + 1) : timestep;
+    size_t base = static_cast<size_t>(row) * timestep;
+    int warp = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    constexpr int NUM_WARPS = ATTN_SOFTMAX_THREADS / 32;
+
+    double local_max = -1e300;
+    for (int k = threadIdx.x; k < k_end; k += ATTN_SOFTMAX_THREADS) {
+        double vz = fmin(fmax(static_cast<double>(var_qk[base + k]), 0.0), 80.0);
+        double v = static_cast<double>(mu_qk[base + k]) + 0.5 * vz;
+        if (v > local_max) local_max = v;
+    }
+    local_max = attn_warp_max_d(local_max);
+    if (lane == 0) warp_buf[warp] = local_max;
+    __syncthreads();
+    if (warp == 0) {
+        double m = lane < NUM_WARPS ? warp_buf[lane] : -1e300;
+        m = attn_warp_max_d(m);
+        if (lane == 0) s_cmax = m;
+    }
+    __syncthreads();
+    double c_max = s_cmax;
+
+    double sum_mu = 0.0, sum_var = 0.0;
+    for (int k = threadIdx.x; k < k_end; k += ATTN_SOFTMAX_THREADS) {
+        double vz = fmin(fmax(static_cast<double>(var_qk[base + k]), 0.0), 80.0);
+        double me = exp(static_cast<double>(mu_qk[base + k]) + 0.5 * vz - c_max);
+        sum_mu += me;
+        sum_var += me * me * expm1(vz);
+    }
+    sum_mu = attn_warp_sum_d(sum_mu);
+    sum_var = attn_warp_sum_d(sum_var);
+    if (lane == 0) {
+        warp_buf[warp] = sum_mu;
+        warp_buf2[warp] = sum_var;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        double sm = lane < NUM_WARPS ? warp_buf[lane] : 0.0;
+        double sv = lane < NUM_WARPS ? warp_buf2[lane] : 0.0;
+        sm = attn_warp_sum_d(sm);
+        sv = attn_warp_sum_d(sv);
+        if (lane == 0) {
+            s_sum_mu = sm;
+            double vls = log1p(sv / (sm * sm));
+            s_var_ls = vls;
+            s_mu_ls = log(sm) - 0.5 * vls;
+        }
+    }
+    __syncthreads();
+
+    double sm_tot = s_sum_mu;
+    double var_ls = s_var_ls;
+    double mu_ls = s_mu_ls;
+    double norm_mu = 0.0;
+    for (int k = threadIdx.x; k < k_end; k += ATTN_SOFTMAX_THREADS) {
+        double vz = fmin(fmax(static_cast<double>(var_qk[base + k]), 0.0), 80.0);
+        double mu_k = static_cast<double>(mu_qk[base + k]);
+        double me = exp(mu_k + 0.5 * vz - c_max);
+        double cov_z_ls = log1p((me / sm_tot) * expm1(vz));
+        double mu_la = (mu_k - c_max) - mu_ls;
+        double var_la = fmax(vz + var_ls - 2.0 * cov_z_ls, 0.0);
+        double ma = exp(mu_la + 0.5 * var_la);
+        mu_att[base + k] = static_cast<float>(ma);
+        var_att[base + k] = static_cast<float>(expm1(var_la));
+        norm_mu += ma;
+    }
+    norm_mu = attn_warp_sum_d(norm_mu);
+    if (lane == 0) warp_buf[warp] = norm_mu;
+    __syncthreads();
+    if (warp == 0) {
+        double nm = lane < NUM_WARPS ? warp_buf[lane] : 0.0;
+        nm = attn_warp_sum_d(nm);
+        if (lane == 0) s_norm = nm;
+    }
+    __syncthreads();
+
+    double inv_norm = 1.0 / s_norm;
+    for (int k = threadIdx.x; k < timestep; k += ATTN_SOFTMAX_THREADS) {
+        if (k < k_end) {
+            double p = static_cast<double>(mu_att[base + k]) * inv_norm;
+            double va = static_cast<double>(var_att[base + k]) * p * p;
+            mu_att[base + k] = static_cast<float>(p);
+            var_att[base + k] = static_cast<float>(fmin(va, p * (1.0 - p)));
+            cov_norm_att[base + k] = static_cast<float>(p * (1.0 - p));
+        } else {
+            mu_att[base + k] = 0.0f;
+            var_att[base + k] = 0.0f;
+            cov_norm_att[base + k] = 0.0f;
+        }
+    }
+}
+
+// Exact diagonal-plus-rank-1 cross-covariance backward for attention softmax.
+__global__ void attn_softmax_bwd_lowrank_cov_cuda(
+    const float *mu_att, const float *remax_cov_m, const float *remax_mu_mt,
+    int timestep, bool use_causal_mask, bool use_cfsoftmax,
+    float *delta_mu_att, float *delta_var_att) {
+    __shared__ double warp_u[ATTN_SOFTMAX_THREADS / 32];
+    __shared__ double warp_s[ATTN_SOFTMAX_THREADS / 32];
+    __shared__ double s_ubar, s_sbar;
+
+    int row = blockIdx.x;
+    int query_t = row % timestep;
+    int k_end = use_causal_mask ? (query_t + 1) : timestep;
+    size_t base = static_cast<size_t>(row) * timestep;
+    int warp = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    constexpr int NUM_WARPS = ATTN_SOFTMAX_THREADS / 32;
+
+    double u_sum = 0.0, s_sum = 0.0;
+    for (int k = threadIdx.x; k < k_end; k += ATTN_SOFTMAX_THREADS) {
+        double p = static_cast<double>(mu_att[base + k]);
+        u_sum += p * static_cast<double>(delta_mu_att[base + k]);
+        s_sum += p * p * static_cast<double>(delta_var_att[base + k]);
+    }
+    u_sum = attn_warp_sum_d(u_sum);
+    s_sum = attn_warp_sum_d(s_sum);
+    if (lane == 0) {
+        warp_u[warp] = u_sum;
+        warp_s[warp] = s_sum;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        double us = lane < NUM_WARPS ? warp_u[lane] : 0.0;
+        double ss = lane < NUM_WARPS ? warp_s[lane] : 0.0;
+        us = attn_warp_sum_d(us);
+        ss = attn_warp_sum_d(ss);
+        if (lane == 0) {
+            s_ubar = us;
+            s_sbar = ss;
+        }
+    }
+    __syncthreads();
+
+    double u_bar = s_ubar;
+    double s_bar = s_sbar;
+    double mt = (!use_cfsoftmax && remax_mu_mt != nullptr)
+                    ? fmax(static_cast<double>(remax_mu_mt[row]), 1e-12)
+                    : 1.0;
+    for (int k = threadIdx.x; k < timestep; k += ATTN_SOFTMAX_THREADS) {
+        if (k < k_end) {
+            double p = static_cast<double>(mu_att[base + k]);
+            double rho = use_cfsoftmax
+                             ? p
+                             : (static_cast<double>(remax_cov_m[base + k]) / mt);
+            double k_kk = rho * (1.0 - p);
+            double dmu_o = static_cast<double>(delta_mu_att[base + k]);
+            double dvar_o = static_cast<double>(delta_var_att[base + k]);
+            delta_mu_att[base + k] = static_cast<float>(rho * (dmu_o - u_bar));
+            delta_var_att[base + k] = static_cast<float>(
+                k_kk * k_kk * dvar_o +
+                rho * rho * (s_bar - p * p * dvar_o));
+        } else {
+            delta_mu_att[base + k] = 0.0f;
+            delta_var_att[base + k] = 0.0f;
+        }
+    }
 }

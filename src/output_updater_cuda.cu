@@ -134,9 +134,44 @@ __global__ void update_delta_z_cuda_heteros(float const* mu_a,
     }
 }
 
+__global__ void categorical_output_update_cuda(
+    float const* __restrict__ mu_a, float const* __restrict__ var_z,
+    int const* __restrict__ labels, double tau, int num_tokens,
+    int num_classes, float* __restrict__ delta_mu,
+    float* __restrict__ delta_var) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(num_tokens) * num_classes;
+    if (idx >= total) return;
+
+    int row = static_cast<int>(idx / num_classes);
+    int col = static_cast<int>(idx - static_cast<size_t>(row) * num_classes);
+    int lbl = labels[row];
+    if (lbl < 0 || lbl >= num_classes) {
+        delta_mu[idx] = 0.0f;
+        delta_var[idx] = 0.0f;
+        return;
+    }
+
+    double y = (col == lbl) ? 1.0 : 0.0;
+    double p = fmin(fmax(static_cast<double>(mu_a[idx]), 0.0), 1.0);
+    double vz = fmax(static_cast<double>(var_z[idx]), 0.0);
+    double h = p * (1.0 - p) / tau;
+    double denom = 1.0 + vz * h;
+    delta_mu[idx] = static_cast<float>((y - p) / denom);
+    delta_var[idx] = static_cast<float>(-h / denom);
+}
+
 OutputUpdaterCuda::OutputUpdaterCuda(int device_idx) {
     this->device_idx = device_idx;
     cudaSetDevice(device_idx);
+}
+
+OutputUpdaterCuda::~OutputUpdaterCuda() {
+    if (this->d_labels != nullptr) {
+        cudaFree(this->d_labels);
+        this->d_labels = nullptr;
+        this->d_labels_cap = 0;
+    }
 }
 
 void OutputUpdaterCuda::set_num_cuda_threads(unsigned int num_threads) {
@@ -268,4 +303,39 @@ void OutputUpdaterCuda::update_output_delta_z_heteros(
         cu_output_states->d_mu_a, cu_output_states->d_var_a,
         cu_output_states->d_jcb, cu_obs->d_mu_obs, num_states,
         cu_delta_states->d_delta_mu, cu_delta_states->d_delta_var);
+}
+
+void OutputUpdaterCuda::update_output_delta_z_categorical(
+    BaseHiddenStates& output_states, BaseHiddenStates& pre_softmax_states,
+    const std::vector<int>& labels, BaseDeltaStates& delta_states, float tau) {
+    cudaSetDevice(this->device_idx);
+    auto* cu_out = dynamic_cast<HiddenStateCuda*>(&output_states);
+    auto* cu_pre = dynamic_cast<HiddenStateCuda*>(&pre_softmax_states);
+    auto* cu_delta = dynamic_cast<DeltaStateCuda*>(&delta_states);
+
+    int num_tokens =
+        static_cast<int>(cu_out->block_size * cu_out->seq_len);
+    int num_classes = static_cast<int>(cu_out->actual_size);
+    if (num_tokens <= 0 || num_classes <= 0) return;
+
+    size_t n_lbl = static_cast<size_t>(num_tokens);
+    if (n_lbl > this->d_labels_cap) {
+        if (this->d_labels != nullptr) cudaFree(this->d_labels);
+        cudaMalloc(&this->d_labels, n_lbl * sizeof(int));
+        this->d_labels_cap = n_lbl;
+    }
+    std::vector<int> padded_labels(n_lbl, -1);
+    size_t copy_n = std::min(n_lbl, labels.size());
+    for (size_t i = 0; i < copy_n; ++i) padded_labels[i] = labels[i];
+    cudaMemcpy(this->d_labels, padded_labels.data(), n_lbl * sizeof(int),
+               cudaMemcpyHostToDevice);
+
+    size_t total = n_lbl * static_cast<size_t>(num_classes);
+    unsigned int blocks = static_cast<unsigned int>(
+        (total + this->num_cuda_threads - 1) / this->num_cuda_threads);
+    double tau_d = std::max(static_cast<double>(tau), 1e-12);
+
+    categorical_output_update_cuda<<<blocks, this->num_cuda_threads>>>(
+        cu_out->d_mu_a, cu_pre->d_var_a, this->d_labels, tau_d, num_tokens,
+        num_classes, cu_delta->d_delta_mu, cu_delta->d_delta_var);
 }

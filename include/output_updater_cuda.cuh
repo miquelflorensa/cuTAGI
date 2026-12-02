@@ -13,8 +13,11 @@ class OutputUpdaterCuda : public BaseOutputUpdater {
     unsigned int num_cuda_threads = 256;
     int device_idx = 0;
 
+    int *d_labels = nullptr;
+    size_t d_labels_cap = 0;
+
     OutputUpdaterCuda(int device_idx);
-    ~OutputUpdaterCuda() = default;
+    ~OutputUpdaterCuda();
 
     void set_num_cuda_threads(unsigned int num_threads);
 
@@ -29,6 +32,11 @@ class OutputUpdaterCuda : public BaseOutputUpdater {
     void update_output_delta_z_heteros(BaseHiddenStates &output_states,
                                        BaseObservation &obs,
                                        BaseDeltaStates &delta_states) override;
+
+    void update_output_delta_z_categorical(
+        BaseHiddenStates &output_states, BaseHiddenStates &pre_softmax_states,
+        const std::vector<int> &labels, BaseDeltaStates &delta_states,
+        float tau = 1.0f) override;
 
     std::string get_name() const override { return "OutputUpdaterCuda"; };
 };

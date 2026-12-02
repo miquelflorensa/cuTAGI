@@ -57,6 +57,9 @@ class LayerNormCuda : public BaseLayerCuda {
     void save(std::ofstream &file) override;
     void load(std::ifstream &file) override;
 
+    bool lowrank_cov = false;
+    void set_lowrank_cov(bool on) override { this->lowrank_cov = on; }
+
     void to(int device_idx) override;
 
    protected:

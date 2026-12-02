@@ -122,6 +122,10 @@ class Sequential {
 
     void set_tf32(bool on);
 
+    void set_lowrank_cov(bool on);
+
+    void set_attn_cfsoftmax(bool on);
+
     void reset_lstm_states();
 
     // Utility function to get layer stack info

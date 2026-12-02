@@ -425,7 +425,9 @@ void Sequential::forward(const std::vector<float> &mu_x,
     }
 
     std::swap(this->output_z_buffer, this->input_z_buffer);
-    this->output_z_buffer->host_stale = this->device.compare("cuda") == 0;
+    bool is_cuda = this->device.compare("cuda") == 0;
+    this->output_z_buffer->host_stale = is_cuda;
+    this->input_z_buffer->host_stale = is_cuda;
 }
 
 void Sequential::forward(BaseHiddenStates &input_states)
@@ -480,7 +482,9 @@ void Sequential::forward(BaseHiddenStates &input_states)
     }
     // Output buffer is considered as the final output of network
     std::swap(this->output_z_buffer, this->input_z_buffer);
-    this->output_z_buffer->host_stale = this->device.compare("cuda") == 0;
+    bool is_cuda = this->device.compare("cuda") == 0;
+    this->output_z_buffer->host_stale = is_cuda;
+    this->input_z_buffer->host_stale = is_cuda;
 }
 
 void Sequential::backward()
@@ -563,6 +567,30 @@ Applies to the current layers, so call it after to_device.
     for (auto &layer : this->layers) {
         for_each_leaf_layer(layer.get(),
                             [on](BaseLayer &leaf) { leaf.set_tf32(on); });
+    }
+}
+
+void Sequential::set_lowrank_cov(bool on)
+/*Enable exact diagonal-plus-low-rank cross-covariance backward updates on
+normalization layers (BatchNorm, LayerNorm, RMSNorm) and attention softmax.
+Applies to the current layers, so call after to_device.
+ */
+{
+    for (auto &layer : this->layers) {
+        for_each_leaf_layer(
+            layer.get(), [on](BaseLayer &leaf) { leaf.set_lowrank_cov(on); });
+    }
+}
+
+void Sequential::set_attn_cfsoftmax(bool on)
+/*Use overflow-free shifted ClosedFormSoftmax inside MultiheadAttention layers.
+Applies to the current layers, so call after to_device.
+ */
+{
+    for (auto &layer : this->layers) {
+        for_each_leaf_layer(layer.get(), [on](BaseLayer &leaf) {
+            leaf.set_attn_cfsoftmax(on);
+        });
     }
 }
 

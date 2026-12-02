@@ -54,5 +54,21 @@ void bind_output_updater(pybind11::module_& modo)
              pybind11::arg("output_states"), pybind11::arg("mu_obs"),
              pybind11::arg("delta_states"),
              "Updates the output given heteroscedastic noise.")
+        .def(
+            "update_categorical",
+            [](OutputUpdater& self, BaseHiddenStates& output_states,
+               BaseHiddenStates& pre_softmax_states,
+               ContiguousArray<int> labels, BaseDeltaStates& delta_states,
+               float tau) {
+                std::vector<int> lbl_vec(labels.data(),
+                                         labels.data() + labels.size());
+                self.update_categorical(output_states, pre_softmax_states,
+                                        lbl_vec, delta_states, tau);
+            },
+            pybind11::arg("output_states"),
+            pybind11::arg("pre_softmax_states"), pybind11::arg("labels"),
+            pybind11::arg("delta_states"), pybind11::arg("tau") = 1.0f,
+            "Computes logit-space Gaussian conditioning updates under a "
+            "Categorical observation model.")
         .def_readwrite("device", &OutputUpdater::device);
 }

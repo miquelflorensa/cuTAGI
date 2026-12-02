@@ -56,6 +56,15 @@ class Sequential:
         return self._cpp_backend.layers
 
     @property
+    def input_z_buffer(self) -> BaseHiddenStates:
+        """The input hidden states buffer (holds pre-activation logits after a trailing activation)."""
+        return self._cpp_backend.input_z_buffer
+
+    @input_z_buffer.setter
+    def input_z_buffer(self, value: BaseHiddenStates):
+        self._cpp_backend.input_z_buffer = value
+
+    @property
     def output_z_buffer(self) -> BaseHiddenStates:
         """The output hidden states buffer from the forward pass."""
         return self._cpp_backend.output_z_buffer
@@ -204,6 +213,25 @@ class Sequential:
         :type on: bool
         """
         self._cpp_backend.set_tf32(on)
+
+    def set_lowrank_cov(self, on: bool):
+        """Enables exact diagonal-plus-low-rank cross-covariance backward updates
+        for BatchNorm, LayerNorm, RMSNorm, and MultiheadAttention softmax.
+        Call after to_device.
+
+        :param on: Enable low-rank cross-covariance backward updates.
+        :type on: bool
+        """
+        self._cpp_backend.set_lowrank_cov(on)
+
+    def set_attn_cfsoftmax(self, on: bool):
+        """Enables overflow-free shifted ClosedFormSoftmax inside
+        MultiheadAttention layers (instead of Remax). Call after to_device.
+
+        :param on: Enable shifted ClosedFormSoftmax in attention.
+        :type on: bool
+        """
+        self._cpp_backend.set_attn_cfsoftmax(on)
 
     def set_var_decay(self, tau: float, min_gain: float = 0.0):
         """Decays the weight variance of every layer except the last one as

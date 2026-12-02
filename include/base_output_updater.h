@@ -72,6 +72,11 @@ class BaseOutputUpdater {
                                                BaseObservation &obs,
                                                BaseDeltaStates &delta_states);
 
+    virtual void update_output_delta_z_categorical(
+        BaseHiddenStates &output_states, BaseHiddenStates &pre_softmax_states,
+        const std::vector<int> &labels, BaseDeltaStates &delta_states,
+        float tau = 1.0f);
+
     virtual std::string get_name() const { return "BaseOutputUpdater"; };
 };
 
@@ -102,4 +107,9 @@ class OutputUpdater {
     void update_heteros(BaseHiddenStates &output_states,
                         std::vector<float> &mu_obs,
                         BaseDeltaStates &delta_states);
+
+    void update_categorical(BaseHiddenStates &output_states,
+                            BaseHiddenStates &pre_softmax_states,
+                            const std::vector<int> &labels,
+                            BaseDeltaStates &delta_states, float tau = 1.0f);
 };

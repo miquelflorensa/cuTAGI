@@ -28,6 +28,7 @@ void bind_sequential(pybind11::module_& m) {
                 return seq;
             }))
         .def_readwrite("layers", &Sequential::layers)
+        .def_readwrite("input_z_buffer", &Sequential::input_z_buffer)
         .def_readwrite("output_z_buffer", &Sequential::output_z_buffer)
         .def_readwrite("input_delta_z_buffer",
                        &Sequential::input_delta_z_buffer)
@@ -50,6 +51,10 @@ void bind_sequential(pybind11::module_& m) {
         .def("set_cap_factor", &Sequential::set_cap_factor,
              pybind11::arg("cap_factor"))
         .def("set_tf32", &Sequential::set_tf32, pybind11::arg("on"))
+        .def("set_lowrank_cov", &Sequential::set_lowrank_cov,
+             pybind11::arg("on"))
+        .def("set_attn_cfsoftmax", &Sequential::set_attn_cfsoftmax,
+             pybind11::arg("on"))
         .def("set_var_decay", &Sequential::set_var_decay, pybind11::arg("tau"),
              pybind11::arg("min_gain") = 0.0f)
         .def("train", &Sequential::train)
