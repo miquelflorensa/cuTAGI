@@ -78,9 +78,10 @@ class OutputUpdater:
         labels: np.ndarray,
         delta_states: BaseDeltaStates,
         tau: float = 1.0,
+        exact_rank1: bool = True,
     ):
         """Computes logit-space conditioning deltas under a Categorical
-        observation model (using shifted ClosedFormSoftmax probabilities and
+        observation model (using shifted MM-Softmax probabilities and
         pre-softmax logit variances).
 
         Supports both image classification ``(B,)`` and sequence next-token
@@ -92,9 +93,12 @@ class OutputUpdater:
         :param labels: Integer class indices of length ``batch_size * seq_len``.
         :param delta_states: Destination delta states (``net.input_delta_z_buffer``).
         :param tau: Likelihood temperature (default ``1.0``, untempered).
+        :param exact_rank1: If ``True`` (default), uses Exact Rank-1 Multinomial
+            Sherman-Morrison inversion; if ``False``, uses diagonal truncation.
         """
         self._cpp_backend.update_categorical(
-            output_states, pre_softmax_states, labels, delta_states, tau
+            output_states, pre_softmax_states, labels, delta_states, tau,
+            exact_rank1,
         )
 
     def update_heteros(

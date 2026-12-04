@@ -207,3 +207,69 @@ std::unique_ptr<BaseLayer> EmbeddingCuda::to_host() {
 
     return host_emb;
 }
+
+__global__ void scalable_reduce_rows_kernel(const float *delta_mu_w,
+                                            const float *var_w,
+                                            const int *d_rows, int num_rows,
+                                            size_t row_size, double *d_q_slot) {
+    int r = blockIdx.x;
+    if (r >= num_rows) return;
+    size_t base = static_cast<size_t>(d_rows[r]) * row_size;
+    __shared__ double s_q[256];
+    double lq = 0.0;
+    for (size_t k = threadIdx.x; k < row_size; k += blockDim.x) {
+        double v = static_cast<double>(var_w[base + k]);
+        if (v > 1e-18) {
+            double dm = static_cast<double>(delta_mu_w[base + k]);
+            lq += (dm * dm) / v;
+        }
+    }
+    s_q[threadIdx.x] = lq;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (threadIdx.x < off) s_q[threadIdx.x] += s_q[threadIdx.x + off];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        atomicAdd(d_q_slot, s_q[0]);
+    }
+}
+
+__global__ void scalable_update_rows_kernel(const float *delta_mu_w,
+                                            const float *delta_var_w,
+                                            float beta, const int *d_rows,
+                                            size_t row_size, float *mu_w,
+                                            float *var_w) {
+    size_t base = static_cast<size_t>(d_rows[blockIdx.x]) * row_size;
+    for (size_t k = threadIdx.x; k < row_size; k += blockDim.x) {
+        size_t idx = base + k;
+        float v = var_w[idx];
+        float m = mu_w[idx];
+        float dm = delta_mu_w[idx];
+        float dv = fminf(delta_var_w[idx], 0.0f);
+        mu_w[idx] = m + beta * dm;
+        float denom = v - dv;
+        var_w[idx] = (denom > 0.0f) ? ((v * v) / denom) : v;
+    }
+}
+
+void EmbeddingCuda::scalable_reduce_q_cuda(double *d_q_slot) const {
+    cudaSetDevice(this->device_idx);
+    if (this->num_touched_rows <= 0) return;
+    scalable_reduce_rows_kernel<<<this->num_touched_rows, 256>>>(
+        this->d_delta_mu_w, this->d_var_w, this->segments.d_touched_row,
+        this->num_touched_rows, static_cast<size_t>(this->embedding_dim),
+        d_q_slot);
+}
+
+void EmbeddingCuda::scalable_apply_update(float beta, float /*prior_pull*/,
+                                          float /*var_w0*/,
+                                          const float * /*r0_rows*/,
+                                          int /*num_rows*/, int /*row_len*/) {
+    cudaSetDevice(this->device_idx);
+    if (this->num_touched_rows <= 0) return;
+    scalable_update_rows_kernel<<<this->num_touched_rows, 256>>>(
+        this->d_delta_mu_w, this->d_delta_var_w, beta,
+        this->segments.d_touched_row, static_cast<size_t>(this->embedding_dim),
+        this->d_mu_w, this->d_var_w);
+}

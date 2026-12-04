@@ -57,6 +57,14 @@ void bind_sequential(pybind11::module_& m) {
              pybind11::arg("on"))
         .def("set_var_decay", &Sequential::set_var_decay, pybind11::arg("tau"),
              pybind11::arg("min_gain") = 0.0f)
+        .def("step_scalable", &Sequential::step_scalable,
+             pybind11::arg("kappa"), pybind11::arg("head_prior_pull") = 0.0f,
+             pybind11::arg("calib_steps") = 10, pybind11::arg("retract") = true)
+        .def("reset_scalable_state", &Sequential::reset_scalable_state)
+        .def("get_scalable_state", &Sequential::get_scalable_state)
+        .def("set_scalable_state", &Sequential::set_scalable_state,
+             pybind11::arg("q0_sums"), pybind11::arg("q0_count"),
+             pybind11::arg("head_var_w0"))
         .def("train", &Sequential::train)
         .def("eval", &Sequential::eval)
         .def("forward", &Sequential::forward_py)
@@ -123,6 +131,7 @@ void bind_sequential(pybind11::module_& m) {
         .def("state_dict", &Sequential::state_dict)
         .def("load_state_dict", &Sequential::load_state_dict)
         .def("get_outputs", &Sequential::get_outputs)
+        .def("get_pre_outputs", &Sequential::get_pre_outputs)
         .def("get_outputs_smoother", &Sequential::get_outputs_smoother)
         .def("get_input_states", &Sequential::get_input_states)
         .def("get_norm_mean_var",

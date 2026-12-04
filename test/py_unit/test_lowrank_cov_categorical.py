@@ -82,6 +82,7 @@ class TestLowRankCovAndCategorical(unittest.TestCase):
                 ).reshape(B, C)
 
                 updater = OutputUpdater(net.device)
+                # 1) Default Exact Rank-1 Multinomial Sherman-Morrison vs dense inverse
                 updater.update_categorical(
                     net.output_z_buffer,
                     net.input_z_buffer,
@@ -98,6 +99,7 @@ class TestLowRankCovAndCategorical(unittest.TestCase):
                 ).reshape(B, C)
 
                 p = mu_a.astype(np.float64)
+                vz = var_z.astype(np.float64)
                 for row in range(B):
                     lbl = int(labels[row])
                     if lbl < 0 or lbl >= C:
@@ -106,13 +108,45 @@ class TestLowRankCovAndCategorical(unittest.TestCase):
                     else:
                         y = np.zeros(C, dtype=np.float64)
                         y[lbl] = 1.0
+                        J = (np.diag(p[row]) - np.outer(p[row], p[row])) / tau
+                        Sigma_post = np.linalg.inv(np.diag(1.0 / vz[row]) + J)
+                        exp_dmu = (Sigma_post @ ((y - p[row]) / tau)) / vz[row]
+                        exp_dvar = (np.diag(Sigma_post) - vz[row]) / (vz[row] ** 2)
+                        np.testing.assert_allclose(dmu[row], exp_dmu, atol=1e-5)
+                        np.testing.assert_allclose(dvar[row], exp_dvar, atol=1e-5)
+                        self.assertLess(abs(float(dmu[row].sum())), 1e-5)
+
+                # 2) Diagonal truncation ablation (exact_rank1=False)
+                updater.update_categorical(
+                    net.output_z_buffer,
+                    net.input_z_buffer,
+                    labels,
+                    net.input_delta_z_buffer,
+                    tau=tau,
+                    exact_rank1=False,
+                )
+                net.delta_z_to_host()
+                dmu_d = np.asarray(
+                    net.input_delta_z_buffer.delta_mu[: B * C]
+                ).reshape(B, C)
+                dvar_d = np.asarray(
+                    net.input_delta_z_buffer.delta_var[: B * C]
+                ).reshape(B, C)
+                for row in range(B):
+                    lbl = int(labels[row])
+                    if lbl < 0 or lbl >= C:
+                        np.testing.assert_allclose(dmu_d[row], 0.0, atol=1e-7)
+                        np.testing.assert_allclose(dvar_d[row], 0.0, atol=1e-7)
+                    else:
+                        y = np.zeros(C, dtype=np.float64)
+                        y[lbl] = 1.0
                         h = p[row] * (1.0 - p[row]) / tau
-                        denom = 1.0 + var_z[row] * h
+                        denom = 1.0 + vz[row] * h
                         np.testing.assert_allclose(
-                            dmu[row], (y - p[row]) / denom, atol=1e-5
+                            dmu_d[row], (y - p[row]) / (tau * denom), atol=1e-5
                         )
                         np.testing.assert_allclose(
-                            dvar[row], -h / denom, atol=1e-5
+                            dvar_d[row], -h / denom, atol=1e-5
                         )
 
     @unittest.skipUnless(_has_cuda(), "CUDA required")

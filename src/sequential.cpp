@@ -52,9 +52,13 @@ every layer that is not a container.
 }  // namespace
 
 // Sequential::Sequential() {}
-Sequential::~Sequential() { this->valid_ = false; }
+Sequential::~Sequential() {
+    this->scalable_free_state();
+    this->valid_ = false;
+}
 
 void Sequential::switch_to_cuda() {
+    this->scalable_free_state();
     for (size_t i = 0; i < this->layers.size(); ++i) {
         auto cuda_layer = layers[i]->to_cuda(this->device_idx);
         layers[i] = std::move(cuda_layer);
@@ -1017,6 +1021,31 @@ Sequential::get_outputs()
 }
 
 std::tuple<pybind11::array_t<float>, pybind11::array_t<float>>
+Sequential::get_pre_outputs() {
+    size_t num_data = this->input_z_buffer->block_size *
+                      this->input_z_buffer->seq_len *
+                      this->input_z_buffer->actual_size;
+    pybind11::array_t<float> py_m_pred(num_data);
+    pybind11::array_t<float> py_v_pred(num_data);
+    float *mu_a_dst = py_m_pred.mutable_data();
+    float *var_a_dst = py_v_pred.mutable_data();
+
+#ifdef USE_CUDA
+    if (this->device.compare("cuda") == 0) {
+        dynamic_cast<HiddenStateCuda *>(this->input_z_buffer.get())
+            ->to_host(mu_a_dst, var_a_dst, num_data);
+        return {py_m_pred, py_v_pred};
+    }
+#endif
+    const auto &mu_a = this->input_z_buffer->mu_a;
+    const auto &var_a = this->input_z_buffer->var_a;
+    std::copy(mu_a.begin(), mu_a.begin() + num_data, mu_a_dst);
+    std::copy(var_a.begin(), var_a.begin() + num_data, var_a_dst);
+
+    return {py_m_pred, py_v_pred};
+}
+
+std::tuple<pybind11::array_t<float>, pybind11::array_t<float>>
 Sequential::get_outputs_smoother()
 /*
  */
@@ -1191,4 +1220,230 @@ void Sequential::set_lstm_states(
 #endif
         }
     }
+}
+
+void Sequential::scalable_free_state() {
+#ifdef USE_CUDA
+    if (this->device == "cuda") {
+        cudaSetDevice(this->device_idx);
+    }
+    for (auto &info : this->scalable_layers) {
+        if (info.d_r0_rows != nullptr) {
+            cudaFree(info.d_r0_rows);
+            info.d_r0_rows = nullptr;
+        }
+    }
+    if (this->d_scalable_q != nullptr) {
+        cudaFree(this->d_scalable_q);
+        this->d_scalable_q = nullptr;
+    }
+#endif
+    this->scalable_layers.clear();
+    this->scalable_inited = false;
+    this->scalable_q0_cnt = 0;
+}
+
+void Sequential::reset_scalable_state() { this->scalable_free_state(); }
+
+void Sequential::scalable_init_layers(bool retract) {
+    this->scalable_free_state();
+    this->scalable_retract_cached = retract;
+
+    std::vector<BaseLayer *> leaves;
+    for (auto &layer : this->layers) {
+        for_each_leaf_layer(layer.get(),
+                            [&](BaseLayer &leaf) { leaves.push_back(&leaf); });
+    }
+
+    int last_linear_idx = -1;
+    for (int i = 0; i < static_cast<int>(leaves.size()); ++i) {
+        if (leaves[i]->num_weights > 0 &&
+            leaves[i]->get_layer_type() == LayerType::Linear) {
+            last_linear_idx = i;
+        }
+    }
+
+    for (int i = 0; i < static_cast<int>(leaves.size()); ++i) {
+        BaseLayer *leaf = leaves[i];
+        if (leaf->num_weights == 0) continue;
+
+        ScalableLayerState info;
+        info.layer = leaf;
+        LayerType lt = leaf->get_layer_type();
+        bool want_rows = false;
+        if (i == last_linear_idx) {
+            info.group = 2;  // OUTPUT (endpoint, Euclidean + exact prior pull)
+        } else if (lt == LayerType::Embedding) {
+            info.group = 3;  // EMBED (endpoint, sparse Euclidean)
+        } else if (lt == LayerType::Norm) {
+            info.group = 1;  // NORM (internal, Euclidean)
+        } else {
+            info.group = 0;  // BACKBONE (internal, scale-invariant rows)
+            if (lt == LayerType::Conv2d && leaf->out_channels > 0 &&
+                leaf->num_weights % leaf->out_channels == 0) {
+                info.num_rows = static_cast<int>(leaf->out_channels);
+                info.row_len =
+                    static_cast<int>(leaf->num_weights / leaf->out_channels);
+                want_rows = retract;
+            } else if (lt == LayerType::MultiheadAttention &&
+                       leaf->input_size > 0 &&
+                       leaf->num_weights % leaf->input_size == 0) {
+                info.row_len = static_cast<int>(leaf->input_size);
+                info.num_rows =
+                    static_cast<int>(leaf->num_weights / leaf->input_size);
+                want_rows = retract;
+            } else if (lt == LayerType::Linear && leaf->output_size > 0 &&
+                       leaf->input_size > 0 &&
+                       leaf->output_size * leaf->input_size ==
+                           leaf->num_weights) {
+                info.num_rows = static_cast<int>(leaf->output_size);
+                info.row_len = static_cast<int>(leaf->input_size);
+                want_rows = retract;
+            }
+        }
+        leaf->scalable_init_state(info.var_w0, info.h_r0_rows, info.d_r0_rows,
+                                  info.num_rows, info.row_len, want_rows);
+        this->scalable_layers.push_back(std::move(info));
+    }
+
+#ifdef USE_CUDA
+    if (this->device == "cuda" && !this->scalable_layers.empty()) {
+        cudaSetDevice(this->device_idx);
+        cudaMalloc(&this->d_scalable_q,
+                   this->scalable_layers.size() * sizeof(double));
+    }
+#endif
+    this->scalable_inited = true;
+}
+
+std::tuple<float, float, float, float, float, float> Sequential::step_scalable(
+    float kappa, float head_prior_pull, int calib_steps, bool retract) {
+    if (!this->scalable_inited || this->scalable_retract_cached != retract) {
+        this->scalable_init_layers(retract);
+    }
+
+    const size_t L = this->scalable_layers.size();
+    if (L == 0) return {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    std::vector<double> h_q(L, 0.0);
+    bool is_cuda = (this->device == "cuda");
+#ifdef USE_CUDA
+    if (is_cuda) {
+        cudaSetDevice(this->device_idx);
+        cudaMemset(this->d_scalable_q, 0, L * sizeof(double));
+        for (size_t i = 0; i < L; ++i) {
+            this->scalable_layers[i].layer->scalable_reduce_q_cuda(
+                this->d_scalable_q + i);
+        }
+        cudaMemcpy(h_q.data(), this->d_scalable_q, L * sizeof(double),
+                   cudaMemcpyDeviceToHost);
+    } else
+#endif
+    {
+        for (size_t i = 0; i < L; ++i) {
+            h_q[i] = this->scalable_layers[i].layer->scalable_reduce_q_cpu();
+        }
+    }
+
+    bool use_q0 = (calib_steps > 0);
+    bool in_calib = use_q0 && (this->scalable_q0_cnt < calib_steps);
+    double kappa_d = static_cast<double>(kappa);
+
+    double max_q_bb = 0.0, max_beta_bb = 0.0, min_beta_bb = 1e9;
+    double beta_head = 0.0, beta_emb = 0.0, max_beta_norm = 0.0;
+
+    for (size_t i = 0; i < L; ++i) {
+        auto &info = this->scalable_layers[i];
+        BaseLayer *leaf = info.layer;
+        size_t ni =
+            leaf->num_weights + (leaf->bias ? leaf->num_biases : static_cast<size_t>(0));
+        double qi = (ni > 0)
+                        ? std::sqrt(std::max(h_q[i], 0.0) /
+                                    static_cast<double>(ni))
+                        : 0.0;
+
+        double beta_d = 0.0;
+        float pull_i = 0.0f;
+        if (kappa_d > 0.0 && qi > 1e-12 && std::isfinite(qi)) {
+            if (info.group == 2 || info.group == 3) {
+                // Endpoint layers (OUTPUT, EMBED): beta = min(1, kappa / q)
+                beta_d = std::min(1.0, kappa_d / qi);
+            } else if (use_q0) {
+                // Internal layers (BACKBONE, NORM): anchor q0 at t=0
+                if (in_calib) {
+                    info.q0_sum += qi;
+                    beta_d = kappa_d / qi;
+                } else {
+                    double q0 =
+                        info.q0_sum / static_cast<double>(this->scalable_q0_cnt);
+                    double denom = std::max(q0, qi);
+                    beta_d = (denom > 1e-12) ? (kappa_d / denom) : 0.0;
+                }
+            } else {
+                beta_d = kappa_d / qi;
+            }
+        }
+
+        if (info.group == 0) {
+            if (qi > max_q_bb) max_q_bb = qi;
+            if (beta_d > max_beta_bb) max_beta_bb = beta_d;
+            if (beta_d < min_beta_bb) min_beta_bb = beta_d;
+        } else if (info.group == 1) {
+            if (beta_d > max_beta_norm) max_beta_norm = beta_d;
+        } else if (info.group == 2) {
+            beta_head = beta_d;
+            pull_i = head_prior_pull;
+        } else if (info.group == 3) {
+            beta_emb = beta_d;
+        }
+
+        const float *r0_ptr = nullptr;
+        if (is_cuda) {
+            r0_ptr = info.d_r0_rows;
+        } else if (!info.h_r0_rows.empty()) {
+            r0_ptr = info.h_r0_rows.data();
+        }
+        leaf->scalable_apply_update(static_cast<float>(beta_d), pull_i,
+                                    info.var_w0, r0_ptr, info.num_rows,
+                                    info.row_len);
+    }
+
+    if (in_calib) {
+        this->scalable_q0_cnt++;
+    }
+    if (min_beta_bb > 1e8) min_beta_bb = 0.0;
+
+    return {static_cast<float>(max_q_bb),  static_cast<float>(max_beta_bb),
+            static_cast<float>(min_beta_bb), static_cast<float>(beta_head),
+            static_cast<float>(beta_emb),  static_cast<float>(max_beta_norm)};
+}
+
+std::tuple<std::vector<double>, int, float> Sequential::get_scalable_state()
+    const {
+    std::vector<double> q0_sums;
+    q0_sums.reserve(this->scalable_layers.size());
+    float head_var_w0 = 0.0f;
+    for (const auto &info : this->scalable_layers) {
+        q0_sums.push_back(info.q0_sum);
+        if (info.group == 2) head_var_w0 = info.var_w0;
+    }
+    return {q0_sums, this->scalable_q0_cnt, head_var_w0};
+}
+
+void Sequential::set_scalable_state(const std::vector<double> &q0_sums,
+                                    int q0_count, float head_var_w0) {
+    if (!this->scalable_inited) {
+        this->scalable_init_layers(true);
+    }
+    if (q0_sums.size() != this->scalable_layers.size()) {
+        throw std::invalid_argument(
+            "set_scalable_state: q0_sums length does not match layer count.");
+    }
+    for (size_t i = 0; i < this->scalable_layers.size(); ++i) {
+        this->scalable_layers[i].q0_sum = q0_sums[i];
+        if (this->scalable_layers[i].group == 2 && head_var_w0 > 0.0f) {
+            this->scalable_layers[i].var_w0 = head_var_w0;
+        }
+    }
+    this->scalable_q0_cnt = q0_count;
 }

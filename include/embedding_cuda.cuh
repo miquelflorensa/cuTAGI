@@ -67,6 +67,11 @@ class EmbeddingCuda : public BaseLayerCuda {
     // Touched rows only; delta_mu_w / delta_var_w hold stale values elsewhere.
     void update_weights() override;
 
+    void scalable_reduce_q_cuda(double *d_q_slot) const override;
+    void scalable_apply_update(float beta, float prior_pull, float var_w0,
+                               const float *r0_rows, int num_rows,
+                               int row_len) override;
+
     std::unique_ptr<BaseLayer> to_host() override;
 
    protected:

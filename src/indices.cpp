@@ -92,6 +92,13 @@ void get_padded_image_dim(int pad, int pad_type, int w, int h, int &w_p,
             offset = 0;
             w_p = w + pad;
             h_p = h + pad;
+        } else if (pad_type == 3) {
+            // Top/left padding only (PyTorch floor-size symmetric strided conv)
+            start_idx = pad;
+            end_idx = w + pad;
+            offset = pad;
+            w_p = w + pad;
+            h_p = h + pad;
         }
     } else {
         start_idx = 0;

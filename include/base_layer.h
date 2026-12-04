@@ -185,6 +185,17 @@ class BaseLayer {
     virtual void preinit_layer();
     int get_neg_var_w_counter();
 
+    // Scalable TAGI layer-local constrained RTS primitives (CPU defaults, CUDA overrides).
+    virtual void scalable_init_state(float &var_w0,
+                                     std::vector<float> &h_r0_rows,
+                                     float *&d_r0_rows, int num_rows,
+                                     int row_len, bool want_rows) const;
+    virtual double scalable_reduce_q_cpu() const;
+    virtual void scalable_reduce_q_cuda(double *d_q_slot) const;
+    virtual void scalable_apply_update(float beta, float prior_pull,
+                                       float var_w0, const float *r0_rows,
+                                       int num_rows, int row_len);
+
    protected:
     void allocate_bwd_vector(int size);
     void fill_output_states(BaseHiddenStates &output_states);

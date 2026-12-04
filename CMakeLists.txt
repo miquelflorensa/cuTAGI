@@ -109,9 +109,8 @@ set(CUDA_LINK_LIBRARIES_KEYWORD PUBLIC)
 
 # Specify GPU architectures to target
 # Adjust as needed (75: Turing, 80/86: Ampere, etc.)
-set(CMAKE_CUDA_ARCHITECTURES 75 80 86)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES 75)
+  set(CMAKE_CUDA_ARCHITECTURES 75 80 86)
 endif()
 
 # Set compiler options

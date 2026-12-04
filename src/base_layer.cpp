@@ -420,3 +420,117 @@ void BaseLayer::preinit_layer()
 }
 
 int BaseLayer::get_neg_var_w_counter() { return this->neg_var_w_counter; }
+
+void BaseLayer::scalable_init_state(float &var_w0,
+                                    std::vector<float> &h_r0_rows,
+                                    float *&d_r0_rows, int num_rows,
+                                    int row_len, bool want_rows) const {
+    var_w0 = 0.0f;
+    h_r0_rows.clear();
+    d_r0_rows = nullptr;
+    if (this->num_weights == 0 || this->var_w.size() < this->num_weights) {
+        return;
+    }
+    double sum_v = 0.0;
+    for (size_t i = 0; i < this->num_weights; ++i) {
+        sum_v += static_cast<double>(this->var_w[i]);
+    }
+    var_w0 = static_cast<float>(sum_v / static_cast<double>(this->num_weights));
+    if (want_rows && num_rows > 0 && row_len > 0 &&
+        static_cast<size_t>(num_rows) * static_cast<size_t>(row_len) ==
+            this->num_weights) {
+        h_r0_rows.resize(static_cast<size_t>(num_rows), 0.0f);
+        for (int r = 0; r < num_rows; ++r) {
+            double s2 = 0.0;
+            size_t base = static_cast<size_t>(r) * static_cast<size_t>(row_len);
+            for (int k = 0; k < row_len; ++k) {
+                double v = static_cast<double>(this->mu_w[base + k]);
+                s2 += v * v;
+            }
+            h_r0_rows[static_cast<size_t>(r)] = static_cast<float>(std::sqrt(s2));
+        }
+    }
+}
+
+double BaseLayer::scalable_reduce_q_cpu() const {
+    double q = 0.0;
+    if (this->num_weights > 0 && this->delta_mu_w.size() >= this->num_weights &&
+        this->var_w.size() >= this->num_weights) {
+        for (size_t i = 0; i < this->num_weights; ++i) {
+            double v = static_cast<double>(this->var_w[i]);
+            if (v > 1e-18) {
+                double dm = static_cast<double>(this->delta_mu_w[i]);
+                q += (dm * dm) / v;
+            }
+        }
+    }
+    if (this->bias && this->num_biases > 0 &&
+        this->delta_mu_b.size() >= this->num_biases &&
+        this->var_b.size() >= this->num_biases) {
+        for (size_t i = 0; i < this->num_biases; ++i) {
+            double v = static_cast<double>(this->var_b[i]);
+            if (v > 1e-18) {
+                double dm = static_cast<double>(this->delta_mu_b[i]);
+                q += (dm * dm) / v;
+            }
+        }
+    }
+    return q;
+}
+
+void BaseLayer::scalable_reduce_q_cuda(double * /*d_q_slot*/) const {
+    throw std::runtime_error(
+        "scalable_reduce_q_cuda called on non-CUDA layer.");
+}
+
+void BaseLayer::scalable_apply_update(float beta, float prior_pull,
+                                      float var_w0, const float *r0_rows,
+                                      int num_rows, int row_len) {
+    if (this->num_weights > 0 && this->mu_w.size() >= this->num_weights) {
+        for (size_t i = 0; i < this->num_weights; ++i) {
+            float v = this->var_w[i];
+            float m = this->mu_w[i];
+            float dm = this->delta_mu_w[i];
+            float dv = std::min(this->delta_var_w[i], 0.0f);
+            float pull = (prior_pull > 0.0f && var_w0 > 0.0f)
+                             ? (prior_pull * (v / var_w0) * m)
+                             : 0.0f;
+            this->mu_w[i] = m + beta * dm - pull;
+            float denom = v - dv;
+            this->var_w[i] = (denom > 0.0f) ? ((v * v) / denom) : v;
+        }
+        if (r0_rows != nullptr && num_rows > 0 && row_len > 0 &&
+            static_cast<size_t>(num_rows) * static_cast<size_t>(row_len) ==
+                this->num_weights) {
+            for (int r = 0; r < num_rows; ++r) {
+                size_t base =
+                    static_cast<size_t>(r) * static_cast<size_t>(row_len);
+                double s2 = 0.0;
+                for (int k = 0; k < row_len; ++k) {
+                    double v = static_cast<double>(this->mu_w[base + k]);
+                    s2 += v * v;
+                }
+                double rad = std::sqrt(s2);
+                float r0 = r0_rows[r];
+                if (rad > 1e-12 && r0 > 0.0f) {
+                    float sc = static_cast<float>(static_cast<double>(r0) / rad);
+                    for (int k = 0; k < row_len; ++k) {
+                        this->mu_w[base + k] *= sc;
+                    }
+                }
+            }
+        }
+    }
+    if (this->bias && this->num_biases > 0 &&
+        this->mu_b.size() >= this->num_biases) {
+        for (size_t i = 0; i < this->num_biases; ++i) {
+            float v = this->var_b[i];
+            float m = this->mu_b[i];
+            float dm = this->delta_mu_b[i];
+            float dv = std::min(this->delta_var_b[i], 0.0f);
+            this->mu_b[i] = m + beta * dm;
+            float denom = v - dv;
+            this->var_b[i] = (denom > 0.0f) ? ((v * v) / denom) : v;
+        }
+    }
+}

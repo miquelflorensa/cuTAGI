@@ -75,7 +75,7 @@ class BaseOutputUpdater {
     virtual void update_output_delta_z_categorical(
         BaseHiddenStates &output_states, BaseHiddenStates &pre_softmax_states,
         const std::vector<int> &labels, BaseDeltaStates &delta_states,
-        float tau = 1.0f);
+        float tau = 1.0f, bool exact_rank1 = true);
 
     virtual std::string get_name() const { return "BaseOutputUpdater"; };
 };
@@ -111,5 +111,6 @@ class OutputUpdater {
     void update_categorical(BaseHiddenStates &output_states,
                             BaseHiddenStates &pre_softmax_states,
                             const std::vector<int> &labels,
-                            BaseDeltaStates &delta_states, float tau = 1.0f);
+                            BaseDeltaStates &delta_states, float tau = 1.0f,
+                            bool exact_rank1 = true);
 };

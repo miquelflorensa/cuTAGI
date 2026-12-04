@@ -73,6 +73,14 @@ class BaseLayerCuda : public BaseLayer {
 
     void copy_params_from(const BaseLayer &source);
 
+    void scalable_init_state(float &var_w0, std::vector<float> &h_r0_rows,
+                             float *&d_r0_rows, int num_rows, int row_len,
+                             bool want_rows) const override;
+    void scalable_reduce_q_cuda(double *d_q_slot) const override;
+    void scalable_apply_update(float beta, float prior_pull, float var_w0,
+                               const float *r0_rows, int num_rows,
+                               int row_len) override;
+
    protected:
     virtual void allocate_param_memory();
     virtual void store_states_for_training_cuda(HiddenStateCuda &input_states,

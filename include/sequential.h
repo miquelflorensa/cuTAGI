@@ -114,6 +114,19 @@ class Sequential {
 
     void step();
 
+    // Scalable TAGI layer-local KL-constrained RTS step (Eqs. 24-31).
+    // Returns (max_q_bb, max_beta_bb, min_beta_bb, beta_head, beta_emb, max_beta_norm).
+    std::tuple<float, float, float, float, float, float> step_scalable(
+        float kappa, float head_prior_pull = 0.0f, int calib_steps = 10,
+        bool retract = true);
+
+    void reset_scalable_state();
+
+    // Serialize/restore anchored q0^(j) calibration and output head var_w0 for exact resume.
+    std::tuple<std::vector<double>, int, float> get_scalable_state() const;
+    void set_scalable_state(const std::vector<double>& q0_sums, int q0_count,
+                            float head_var_w0);
+
     void set_output_indices(const std::vector<int>& unit_idx, int n_obs);
 
     void set_cap_factor(float cap_factor);
@@ -161,6 +174,9 @@ class Sequential {
     get_outputs();
 
     std::tuple<pybind11::array_t<float>, pybind11::array_t<float>>
+    get_pre_outputs();
+
+    std::tuple<pybind11::array_t<float>, pybind11::array_t<float>>
     get_outputs_smoother();
 
     std::tuple<pybind11::array_t<float>, pybind11::array_t<float>>
@@ -193,5 +209,23 @@ class Sequential {
             lstm_states);
 
    private:
+    struct ScalableLayerState {
+        BaseLayer *layer = nullptr;
+        int group = 0;  // 0=BACKBONE, 1=NORM, 2=OUTPUT, 3=EMBED
+        float var_w0 = 0.0f;
+        int num_rows = 0;
+        int row_len = 0;
+        std::vector<float> h_r0_rows;
+        float *d_r0_rows = nullptr;
+        double q0_sum = 0.0;
+    };
+    bool scalable_inited = false;
+    bool scalable_retract_cached = true;
+    int scalable_q0_cnt = 0;
+    std::vector<ScalableLayerState> scalable_layers;
+    double *d_scalable_q = nullptr;
+
+    void scalable_init_layers(bool retract);
+    void scalable_free_state();
     void compute_input_output_size();
 };

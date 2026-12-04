@@ -12,9 +12,9 @@ class Conv2dCuda : public BaseLayerCuda {
     int stride = 1;
     int padding_type = 1;
 
-    int *d_idx_mwa_2;
-    int *d_idx_cov_zwa_1;
-    int *d_idx_var_z_ud;
+    int *d_idx_mwa_2 = nullptr;
+    int *d_idx_cov_zwa_1 = nullptr;
+    int *d_idx_var_z_ud = nullptr;
     std::vector<int> idx_mwa_2;
     std::vector<int> idx_cov_zwa_1;
     std::vector<int> idx_var_z_ud;
@@ -61,6 +61,8 @@ class Conv2dCuda : public BaseLayerCuda {
     std::unique_ptr<BaseLayer> to_host() override;
 
     void preinit_layer() override;
+    bool use_tf32 = false;
+    void set_tf32(bool on) override { this->use_tf32 = on; }
 
     void to(int device_idx_) override;
 

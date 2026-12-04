@@ -6,6 +6,7 @@
 #ifdef USE_CUDA
 #include "../include/conv2d_layer_cuda.cuh"
 #endif
+#include <algorithm>
 #include <thread>
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -610,6 +611,9 @@ std::tuple<int, int> compute_downsample_img_size_v2(int kernel, int stride,
     } else if (pad_type == 2) {
         nom_w = wi - kernel + pad;
         nom_h = hi - kernel + pad;
+    } else if (pad_type == 3) {
+        return {(wi - kernel + pad) / stride + 1,
+                (hi - kernel + pad) / stride + 1};
     } else {
         nom_w = wi - kernel;
         nom_h = hi - kernel;
@@ -658,6 +662,22 @@ std::tuple<int, int> get_number_param_conv_v2(int kernel, int fi, int fo,
     return {n_w, n_b};
 }
 
+RefIndexOut get_ref_idx_all_inputs(std::vector<int> &M, int pad, int pad_idx,
+                                   int n_in) {
+    std::vector<int> uM(n_in);
+    for (int i = 0; i < n_in; i++) uM[i] = i + 1;
+    std::vector<int> N = hist_count(M, uM);
+    std::vector<int> base_idx;
+    int Ne;
+    std::tie(base_idx, Ne) = get_base_idx(N);
+    int w = N.size();
+    int h = *std::max_element(N.begin(), N.end());
+    std::vector<int> ordered_idx = get_idx_from_base(base_idx, uM, pad_idx, w, h);
+    std::vector<int> ref, pad_pos;
+    std::tie(ref, pad_pos) = get_sorted_reference(ordered_idx, M, pad, pad_idx);
+    return {ref, base_idx, pad_pos, w, h};
+}
+
 Conv2dIndex get_conv2d_idx(int kernel, int stride, int wi, int hi, int wo,
                            int ho, int pad, int pad_type, int pad_idx_in,
                            int pad_idx_out, int param_pad_idx)
@@ -702,7 +722,9 @@ Conv2dIndex get_conv2d_idx(int kernel, int stride, int wi, int hi, int wo,
         get_receptive_field(img, padded_img, kernel, stride, wo, ho, w_p, h_p);
 
     // Get unique indices and its frequency of the receptive field
-    auto Fmwa_2 = get_ref_idx(Fmwa_2_idx, pad, pad_idx_in);
+    auto Fmwa_2 = pad_type == 3
+                      ? get_ref_idx_all_inputs(Fmwa_2_idx, pad, pad_idx_in, wi * hi)
+                      : get_ref_idx(Fmwa_2_idx, pad, pad_idx_in);
 
     // Get indices for FCzwa 1
     tmp = get_FCzwa_1_idx(kernel, wo, ho, pad, Fmwa_2.pad_pos, Fmwa_2.ref,

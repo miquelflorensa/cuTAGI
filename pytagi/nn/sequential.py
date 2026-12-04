@@ -297,6 +297,54 @@ class Sequential:
         """Performs a single step of inference to update the parameters."""
         self._cpp_backend.step()
 
+    def step_scalable(
+        self,
+        eta: float,
+        g: float = 1.0,
+        head_prior_pull: float = 0.0,
+        calib_steps: int = 10,
+        retract: bool = True,
+    ) -> Tuple[float, float, float, float, float, float]:
+        """Applies one Scalable TAGI layer-local KL-constrained RTS update.
+
+        Computes the universal per-parameter Fisher-Rao budget ``kappa = eta / g``
+        from the angular step budget ``eta`` (radians/step) and backbone prior
+        uncertainty scale ``g``, updates variances in precision form, applies
+        fused minimum-KL spherical retraction on scale-invariant backbone rows,
+        and applies the exact Euclidean Gaussian prior pull on output head weights.
+
+        :param eta: Dimensionless angular step budget (radians per mini-batch).
+        :param g: Dimensionless backbone prior uncertainty scale (default ``1.0``).
+        :param head_prior_pull: Mini-batch prior fraction ``B / N`` for the output
+            head weights (default ``0.0``).
+        :param calib_steps: Number of initial mini-batches used to anchor
+            ``q_0^(j)`` on internal layers (default ``10``; set ``0`` to disable).
+        :param retract: Whether to enforce per-row spherical radial retraction on
+            scale-invariant backbone weight matrices (default ``True``).
+        :return: Diagnostics ``(max_q_bb, max_beta_bb, min_beta_bb, beta_head,
+            beta_emb, max_beta_norm)``.
+        """
+        kappa = float(eta) / max(float(g), 1e-12)
+        return self._cpp_backend.step_scalable(
+            kappa, float(head_prior_pull), int(calib_steps), bool(retract)
+        )
+
+    def reset_scalable_state(self) -> None:
+        """Resets cached Scalable TAGI anchors (q0 and initial row radii)."""
+        self._cpp_backend.reset_scalable_state()
+
+    def get_scalable_state(self) -> Tuple[list, int, float]:
+        """Returns ``(q0_sums, q0_count, head_var_w0)`` for exact checkpoint resume."""
+        return self._cpp_backend.get_scalable_state()
+
+    def set_scalable_state(
+        self, q0_sums: list, q0_count: int, head_var_w0: float
+    ) -> None:
+        """Restores ``(q0_sums, q0_count, head_var_w0)`` after loading a checkpoint."""
+        self._cpp_backend.set_scalable_state(
+            list(q0_sums), int(q0_count), float(head_var_w0)
+        )
+
     def set_output_indices(self, unit_idx: np.ndarray, n_obs: int):
         """Restricts the readout to the path units of the next forward.
 
@@ -444,6 +492,10 @@ class Sequential:
         :rtype: Tuple[np.ndarray, np.ndarray]
         """
         return self._cpp_backend.get_outputs()
+
+    def get_pre_outputs(self) -> Tuple[np.ndarray, np.ndarray]:
+        """Gets the pre-output layer states (e.g. Gaussian logits before softmax)."""
+        return self._cpp_backend.get_pre_outputs()
 
     def get_outputs_smoother(self) -> Tuple[np.ndarray, np.ndarray]:
         """Gets the outputs from the last smoother pass.

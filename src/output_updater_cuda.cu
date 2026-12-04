@@ -157,7 +157,7 @@ __global__ void categorical_output_update_cuda(
     double vz = fmax(static_cast<double>(var_z[idx]), 0.0);
     double h = p * (1.0 - p) / tau;
     double denom = 1.0 + vz * h;
-    delta_mu[idx] = static_cast<float>((y - p) / denom);
+    delta_mu[idx] = static_cast<float>((y - p) / (tau * denom));
     delta_var[idx] = static_cast<float>(-h / denom);
 }
 
@@ -305,9 +305,92 @@ void OutputUpdaterCuda::update_output_delta_z_heteros(
         cu_delta_states->d_delta_mu, cu_delta_states->d_delta_var);
 }
 
+__device__ __forceinline__ double ou_warp_sum_d(double v) {
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xffffffff, v, off);
+    }
+    return v;
+}
+
+__global__ void categorical_rank1_output_update_cuda(
+    const float* __restrict__ d_p, const float* __restrict__ d_vz,
+    const int* __restrict__ d_labels, double tau, int num_tokens,
+    int num_classes, float* __restrict__ d_delta_mu,
+    float* __restrict__ d_delta_var) {
+    int row = blockIdx.x;
+    if (row >= num_tokens) return;
+    constexpr int T = 256;
+    __shared__ double sm_alpha[T / 32];
+    __shared__ double sm_S[T / 32];
+    __shared__ double sh_alpha;
+    __shared__ double sh_S;
+
+    int lbl = d_labels[row];
+    size_t base = static_cast<size_t>(row) * num_classes;
+    if (lbl < 0 || lbl >= num_classes) {
+        for (int col = threadIdx.x; col < num_classes; col += blockDim.x) {
+            d_delta_mu[base + col] = 0.0f;
+            d_delta_var[base + col] = 0.0f;
+        }
+        return;
+    }
+
+    double l_alpha = 0.0;
+    double l_S = 0.0;
+    for (int col = threadIdx.x; col < num_classes; col += blockDim.x) {
+        size_t idx = base + col;
+        double y = (col == lbl) ? 1.0 : 0.0;
+        double p = fmin(fmax(static_cast<double>(d_p[idx]), 0.0), 1.0);
+        double vz = fmax(static_cast<double>(d_vz[idx]), 0.0);
+        double vp_tau = vz * p / tau;
+        double a = 1.0 / (1.0 + vp_tau);
+        l_alpha += a * p;
+        l_S += vp_tau * a * (y - p);
+    }
+
+    l_alpha = ou_warp_sum_d(l_alpha);
+    l_S = ou_warp_sum_d(l_S);
+    int warp = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    if (lane == 0) {
+        sm_alpha[warp] = l_alpha;
+        sm_S[warp] = l_S;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        constexpr int NW = T / 32;
+        double va = (lane < NW) ? sm_alpha[lane] : 0.0;
+        double vs = (lane < NW) ? sm_S[lane] : 0.0;
+        va = ou_warp_sum_d(va);
+        vs = ou_warp_sum_d(vs);
+        if (lane == 0) {
+            sh_alpha = fmax(va, 1e-12);
+            sh_S = vs;
+        }
+    }
+    __syncthreads();
+
+    double alpha = sh_alpha;
+    double S_over_ta = sh_S / (tau * alpha);
+    for (int col = threadIdx.x; col < num_classes; col += blockDim.x) {
+        size_t idx = base + col;
+        double y = (col == lbl) ? 1.0 : 0.0;
+        double p = fmin(fmax(static_cast<double>(d_p[idx]), 0.0), 1.0);
+        double vz = fmax(static_cast<double>(d_vz[idx]), 0.0);
+        double a = 1.0 / (1.0 + vz * p / tau);
+        double ap = a * p;
+        double u = a * ((y - p) / tau + S_over_ta * p);
+        double dv = -(ap / tau) * fmax(1.0 - ap / alpha, 0.0);
+        d_delta_mu[idx] = static_cast<float>(u);
+        d_delta_var[idx] = static_cast<float>(dv);
+    }
+}
+
 void OutputUpdaterCuda::update_output_delta_z_categorical(
     BaseHiddenStates& output_states, BaseHiddenStates& pre_softmax_states,
-    const std::vector<int>& labels, BaseDeltaStates& delta_states, float tau) {
+    const std::vector<int>& labels, BaseDeltaStates& delta_states, float tau,
+    bool exact_rank1) {
     cudaSetDevice(this->device_idx);
     auto* cu_out = dynamic_cast<HiddenStateCuda*>(&output_states);
     auto* cu_pre = dynamic_cast<HiddenStateCuda*>(&pre_softmax_states);
@@ -330,12 +413,17 @@ void OutputUpdaterCuda::update_output_delta_z_categorical(
     cudaMemcpy(this->d_labels, padded_labels.data(), n_lbl * sizeof(int),
                cudaMemcpyHostToDevice);
 
-    size_t total = n_lbl * static_cast<size_t>(num_classes);
-    unsigned int blocks = static_cast<unsigned int>(
-        (total + this->num_cuda_threads - 1) / this->num_cuda_threads);
     double tau_d = std::max(static_cast<double>(tau), 1e-12);
-
-    categorical_output_update_cuda<<<blocks, this->num_cuda_threads>>>(
-        cu_out->d_mu_a, cu_pre->d_var_a, this->d_labels, tau_d, num_tokens,
-        num_classes, cu_delta->d_delta_mu, cu_delta->d_delta_var);
+    if (exact_rank1) {
+        categorical_rank1_output_update_cuda<<<num_tokens, 256>>>(
+            cu_out->d_mu_a, cu_pre->d_var_a, this->d_labels, tau_d, num_tokens,
+            num_classes, cu_delta->d_delta_mu, cu_delta->d_delta_var);
+    } else {
+        size_t total = n_lbl * static_cast<size_t>(num_classes);
+        unsigned int blocks = static_cast<unsigned int>(
+            (total + this->num_cuda_threads - 1) / this->num_cuda_threads);
+        categorical_output_update_cuda<<<blocks, this->num_cuda_threads>>>(
+            cu_out->d_mu_a, cu_pre->d_var_a, this->d_labels, tau_d, num_tokens,
+            num_classes, cu_delta->d_delta_mu, cu_delta->d_delta_var);
+    }
 }

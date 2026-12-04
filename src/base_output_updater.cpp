@@ -324,7 +324,8 @@ void BaseOutputUpdater::update_output_delta_z_heteros(
 
 void BaseOutputUpdater::update_output_delta_z_categorical(
     BaseHiddenStates& output_states, BaseHiddenStates& pre_softmax_states,
-    const std::vector<int>& labels, BaseDeltaStates& delta_states, float tau) {
+    const std::vector<int>& labels, BaseDeltaStates& delta_states, float tau,
+    bool exact_rank1) {
     const int num_tokens =
         static_cast<int>(output_states.block_size * output_states.seq_len);
     const int num_classes = static_cast<int>(output_states.actual_size);
@@ -337,17 +338,57 @@ void BaseOutputUpdater::update_output_delta_z_categorical(
         if (lbl < 0 || lbl >= num_classes) {
             continue;
         }
-        for (int col = 0; col < num_classes; ++col) {
-            const size_t idx = base + col;
-            const double y = (col == lbl) ? 1.0 : 0.0;
-            const double p = std::min(
-                std::max(static_cast<double>(output_states.mu_a[idx]), 0.0), 1.0);
-            const double vz =
-                std::max(static_cast<double>(pre_softmax_states.var_a[idx]), 0.0);
-            const double h = p * (1.0 - p) / tau_d;
-            const double denom = 1.0 + vz * h;
-            delta_states.delta_mu[idx] = static_cast<float>((y - p) / denom);
-            delta_states.delta_var[idx] = static_cast<float>(-h / denom);
+        if (exact_rank1) {
+            // Exact Rank-1 Multinomial Sherman-Morrison conditioning:
+            //   Sigma_{Z|y}^{-1} = (Sigma_Z^{-1} + diag(p)/tau) - p p^T / tau.
+            double alpha = 0.0;
+            double S_tau = 0.0;
+            for (int col = 0; col < num_classes; ++col) {
+                const size_t idx = base + col;
+                const double y = (col == lbl) ? 1.0 : 0.0;
+                const double p = std::min(
+                    std::max(static_cast<double>(output_states.mu_a[idx]), 0.0),
+                    1.0);
+                const double vz = std::max(
+                    static_cast<double>(pre_softmax_states.var_a[idx]), 0.0);
+                const double vp_tau = vz * p / tau_d;
+                const double a = 1.0 / (1.0 + vp_tau);
+                alpha += a * p;
+                S_tau += vp_tau * a * (y - p);
+            }
+            alpha = std::max(alpha, 1e-12);
+            const double S_over_ta = S_tau / (tau_d * alpha);
+            for (int col = 0; col < num_classes; ++col) {
+                const size_t idx = base + col;
+                const double y = (col == lbl) ? 1.0 : 0.0;
+                const double p = std::min(
+                    std::max(static_cast<double>(output_states.mu_a[idx]), 0.0),
+                    1.0);
+                const double vz = std::max(
+                    static_cast<double>(pre_softmax_states.var_a[idx]), 0.0);
+                const double a = 1.0 / (1.0 + vz * p / tau_d);
+                const double ap = a * p;
+                delta_states.delta_mu[idx] =
+                    static_cast<float>(a * ((y - p) / tau_d + S_over_ta * p));
+                delta_states.delta_var[idx] = static_cast<float>(
+                    -(ap / tau_d) * std::max(1.0 - ap / alpha, 0.0));
+            }
+        } else {
+            // Diagonal truncation baseline (for ablation only)
+            for (int col = 0; col < num_classes; ++col) {
+                const size_t idx = base + col;
+                const double y = (col == lbl) ? 1.0 : 0.0;
+                const double p = std::min(
+                    std::max(static_cast<double>(output_states.mu_a[idx]), 0.0),
+                    1.0);
+                const double vz = std::max(
+                    static_cast<double>(pre_softmax_states.var_a[idx]), 0.0);
+                const double h = p * (1.0 - p) / tau_d;
+                const double denom = 1.0 + vz * h;
+                delta_states.delta_mu[idx] =
+                    static_cast<float>((y - p) / (tau_d * denom));
+                delta_states.delta_var[idx] = static_cast<float>(-h / denom);
+            }
         }
     }
 }
@@ -448,8 +489,9 @@ void OutputUpdater::update_categorical(BaseHiddenStates& output_states,
                                        BaseHiddenStates& pre_softmax_states,
                                        const std::vector<int>& labels,
                                        BaseDeltaStates& delta_states,
-                                       float tau) {
+                                       float tau, bool exact_rank1) {
     match_token_shape(output_states, delta_states);
     this->updater->update_output_delta_z_categorical(
-        output_states, pre_softmax_states, labels, delta_states, tau);
+        output_states, pre_softmax_states, labels, delta_states, tau,
+        exact_rank1);
 }

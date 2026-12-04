@@ -59,16 +59,19 @@ void bind_output_updater(pybind11::module_& modo)
             [](OutputUpdater& self, BaseHiddenStates& output_states,
                BaseHiddenStates& pre_softmax_states,
                ContiguousArray<int> labels, BaseDeltaStates& delta_states,
-               float tau) {
+               float tau, bool exact_rank1) {
                 std::vector<int> lbl_vec(labels.data(),
                                          labels.data() + labels.size());
                 self.update_categorical(output_states, pre_softmax_states,
-                                        lbl_vec, delta_states, tau);
+                                        lbl_vec, delta_states, tau,
+                                        exact_rank1);
             },
             pybind11::arg("output_states"),
             pybind11::arg("pre_softmax_states"), pybind11::arg("labels"),
             pybind11::arg("delta_states"), pybind11::arg("tau") = 1.0f,
-            "Computes logit-space Gaussian conditioning updates under a "
-            "Categorical observation model.")
+            pybind11::arg("exact_rank1") = true,
+            "Computes logit-space Gaussian conditioning updates under an "
+            "untempered Categorical observation model (Exact Rank-1 "
+            "Multinomial Sherman-Morrison by default).")
         .def_readwrite("device", &OutputUpdater::device);
 }

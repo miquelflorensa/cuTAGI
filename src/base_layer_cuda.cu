@@ -613,3 +613,206 @@ void BaseLayerCuda::copy_params_from(const BaseLayer &source) {
 
     this->params_to_device();
 }
+
+// ============================================================================
+// Scalable TAGI layer-local constrained RTS kernels (Eqs. 24, 25, 30, 31)
+// ============================================================================
+
+__global__ void scalable_reduce_q_kernel(const float *delta_mu,
+                                         const float *var, size_t size,
+                                         double *d_q_slot) {
+    __shared__ double s_q[256];
+    double lq = 0.0;
+    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = tid; i < size; i += stride) {
+        double v = static_cast<double>(var[i]);
+        if (v > 1e-18) {
+            double dm = static_cast<double>(delta_mu[i]);
+            lq += (dm * dm) / v;
+        }
+    }
+    s_q[threadIdx.x] = lq;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (threadIdx.x < off) s_q[threadIdx.x] += s_q[threadIdx.x + off];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        atomicAdd(d_q_slot, s_q[0]);
+    }
+}
+
+__global__ void scalable_reduce_var_kernel(const float *var, size_t size,
+                                           double *d_sum_v) {
+    __shared__ double s_v[256];
+    double lv = 0.0;
+    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = tid; i < size; i += stride) {
+        lv += static_cast<double>(var[i]);
+    }
+    s_v[threadIdx.x] = lv;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (threadIdx.x < off) s_v[threadIdx.x] += s_v[threadIdx.x + off];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        atomicAdd(d_sum_v, s_v[0]);
+    }
+}
+
+__global__ void scalable_row_norms_kernel(const float *mu_w, int num_rows,
+                                          int row_len, float *d_r0) {
+    int row = blockIdx.x;
+    if (row >= num_rows) return;
+    __shared__ double s_sum[256];
+    double lsum = 0.0;
+    const float *rptr = mu_w + static_cast<size_t>(row) * static_cast<size_t>(row_len);
+    for (int k = threadIdx.x; k < row_len; k += blockDim.x) {
+        double v = static_cast<double>(rptr[k]);
+        lsum += v * v;
+    }
+    s_sum[threadIdx.x] = lsum;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (threadIdx.x < off) s_sum[threadIdx.x] += s_sum[threadIdx.x + off];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        d_r0[row] = static_cast<float>(sqrt(s_sum[0]));
+    }
+}
+
+__global__ void scalable_retract_rows_kernel(float *mu_w, const float *d_r0,
+                                             int num_rows, int row_len) {
+    int row = blockIdx.x;
+    if (row >= num_rows) return;
+    __shared__ double s_sum[256];
+    double lsum = 0.0;
+    float *rptr = mu_w + static_cast<size_t>(row) * static_cast<size_t>(row_len);
+    for (int k = threadIdx.x; k < row_len; k += blockDim.x) {
+        double v = static_cast<double>(rptr[k]);
+        lsum += v * v;
+    }
+    s_sum[threadIdx.x] = lsum;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (threadIdx.x < off) s_sum[threadIdx.x] += s_sum[threadIdx.x + off];
+        __syncthreads();
+    }
+    __shared__ float scale;
+    if (threadIdx.x == 0) {
+        double rad = sqrt(s_sum[0]);
+        float r0 = d_r0[row];
+        scale = (rad > 1e-12 && r0 > 0.0f)
+                    ? static_cast<float>(static_cast<double>(r0) / rad)
+                    : 1.0f;
+    }
+    __syncthreads();
+    float sc = scale;
+    if (sc != 1.0f) {
+        for (int k = threadIdx.x; k < row_len; k += blockDim.x) {
+            rptr[k] *= sc;
+        }
+    }
+}
+
+__global__ void scalable_update_dense_kernel(const float *delta_mu,
+                                             const float *delta_var, float beta,
+                                             float prior_pull, float var_w0,
+                                             size_t size, float *mu,
+                                             float *var) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < size) {
+        float v = var[i];
+        float m = mu[i];
+        float dm = delta_mu[i];
+        float dv = fminf(delta_var[i], 0.0f);
+        float pull = (prior_pull > 0.0f && var_w0 > 0.0f)
+                         ? (prior_pull * (v / var_w0) * m)
+                         : 0.0f;
+        mu[i] = m + beta * dm - pull;
+        float denom = v - dv;
+        var[i] = (denom > 0.0f) ? ((v * v) / denom) : v;
+    }
+}
+
+void BaseLayerCuda::scalable_init_state(float &var_w0,
+                                        std::vector<float> &h_r0_rows,
+                                        float *&d_r0_rows, int num_rows,
+                                        int row_len, bool want_rows) const {
+    cudaSetDevice(this->device_idx);
+    var_w0 = 0.0f;
+    h_r0_rows.clear();
+    d_r0_rows = nullptr;
+    if (this->num_weights == 0 || this->d_mu_w == nullptr ||
+        this->d_var_w == nullptr) {
+        return;
+    }
+    double *d_sum = nullptr;
+    cudaMalloc(&d_sum, sizeof(double));
+    cudaMemset(d_sum, 0, sizeof(double));
+    int blocks = static_cast<int>((this->num_weights + 255) / 256);
+    if (blocks > 1024) blocks = 1024;
+    scalable_reduce_var_kernel<<<blocks, 256>>>(this->d_var_w,
+                                                this->num_weights, d_sum);
+    double h_sum = 0.0;
+    cudaMemcpy(&h_sum, d_sum, sizeof(double), cudaMemcpyDeviceToHost);
+    cudaFree(d_sum);
+    var_w0 = static_cast<float>(h_sum / static_cast<double>(this->num_weights));
+    if (want_rows && num_rows > 0 && row_len > 0 &&
+        static_cast<size_t>(num_rows) * static_cast<size_t>(row_len) ==
+            this->num_weights) {
+        cudaMalloc(&d_r0_rows, static_cast<size_t>(num_rows) * sizeof(float));
+        scalable_row_norms_kernel<<<num_rows, 256>>>(this->d_mu_w, num_rows,
+                                                     row_len, d_r0_rows);
+    }
+}
+
+void BaseLayerCuda::scalable_reduce_q_cuda(double *d_q_slot) const {
+    cudaSetDevice(this->device_idx);
+    if (this->num_weights > 0 && this->d_delta_mu_w != nullptr &&
+        this->d_var_w != nullptr) {
+        int blocks = static_cast<int>((this->num_weights + 255) / 256);
+        if (blocks > 1024) blocks = 1024;
+        scalable_reduce_q_kernel<<<blocks, 256>>>(
+            this->d_delta_mu_w, this->d_var_w, this->num_weights, d_q_slot);
+    }
+    if (this->bias && this->num_biases > 0 && this->d_delta_mu_b != nullptr &&
+        this->d_var_b != nullptr) {
+        int blocks = static_cast<int>((this->num_biases + 255) / 256);
+        if (blocks > 1024) blocks = 1024;
+        scalable_reduce_q_kernel<<<blocks, 256>>>(
+            this->d_delta_mu_b, this->d_var_b, this->num_biases, d_q_slot);
+    }
+}
+
+void BaseLayerCuda::scalable_apply_update(float beta, float prior_pull,
+                                          float var_w0, const float *r0_rows,
+                                          int num_rows, int row_len) {
+    cudaSetDevice(this->device_idx);
+    if (this->num_weights > 0 && this->d_mu_w != nullptr) {
+        unsigned int threads = 256;
+        unsigned int blocks =
+            static_cast<unsigned int>((this->num_weights + threads - 1) / threads);
+        scalable_update_dense_kernel<<<blocks, threads>>>(
+            this->d_delta_mu_w, this->d_delta_var_w, beta, prior_pull, var_w0,
+            this->num_weights, this->d_mu_w, this->d_var_w);
+        if (r0_rows != nullptr && num_rows > 0 && row_len > 0 &&
+            static_cast<size_t>(num_rows) * static_cast<size_t>(row_len) ==
+                this->num_weights) {
+            scalable_retract_rows_kernel<<<num_rows, 256>>>(
+                this->d_mu_w, r0_rows, num_rows, row_len);
+        }
+    }
+    if (this->bias && this->num_biases > 0 && this->d_mu_b != nullptr) {
+        unsigned int threads = 256;
+        unsigned int blocks =
+            static_cast<unsigned int>((this->num_biases + threads - 1) / threads);
+        scalable_update_dense_kernel<<<blocks, threads>>>(
+            this->d_delta_mu_b, this->d_delta_var_b, beta, 0.0f, 0.0f,
+            this->num_biases, this->d_mu_b, this->d_var_b);
+    }
+}

@@ -11,7 +11,8 @@ class AvgPool2dCuda : public BaseLayerCuda {
     size_t row_zw = 0, col_z_ud = 0;
     bool overlap = true;
 
-    int *d_pool_idx, *d_z_ud_idx;
+    int *d_pool_idx = nullptr;
+    int *d_z_ud_idx = nullptr;
 
     AvgPool2dCuda(size_t kernel_size, int stride = -1, int padding = 0,
                   int padding_type = 0, int device_idx = 0);
