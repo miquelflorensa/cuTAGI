@@ -88,6 +88,9 @@ All vision metrics below are evaluated on **strictly raw, unscaled native Bayesi
 | `GPT2_10k_scalable` (const $\eta=0.01$) | 10k | 7.3m | 5.5245 | 250.77 | 79.62% | 0.0139 | 0.9088 | 1.0000 | 56.8 |
 | `GPT2_10k_val_noQ0` (`calib_steps=0`) | 10k | 7.3m | 5.8852 | 359.68 | 82.12% | 0.0089 | 0.9263 | 1.0000 | 73.8 |
 | `GPT2_10k_val_diagCat` (`exact_rank1=0`) | 10k | 6.8m | 5.5099 | 247.13 | 79.50% | 0.0155 | 0.9077 | 1.0000 | 73.3 |
+| **`GPT2_12L_169M` (`12L/12H/768D`, $T=256$, `mixture_relu`)** | 250k | 560.0m | **3.7783** | **43.74** | **65.55%** | **0.0050** | **0.7868** | 1.0000 | 21.1 |
+| PyTorch AdamW (`4L/8H/768D`, $T=64$, `s44`) | 100k | 14.8m | 5.4183 | 225.49 | 73.66% | 0.0126 | 0.8596 | 1.0000 | — |
+| PyTorch AdamW Tuned (`4L/8H/768D`, $T=64$, `s44`) | 100k | 14.8m | 5.4223 | 226.39 | 73.50% | 0.0109 | 0.8590 | 1.0000 | — |
 
 ## 6. ImageNet-1k ResNet-18 Verification (`IN1K_E3_scalable_g010_B128_eta001`)
 
@@ -101,3 +104,30 @@ All vision metrics below are evaluated on **strictly raw, unscaled native Bayesi
 | 2 | 73.08% | 3.5711 | `[1.05, 0.99, 2.0]` | 53.2m |
 | 3 | 62.86% | 3.0571 | `[1.08, 0.98, 2.2]` | 53.3m |
 
+## 7. PyTorch Backpropagation Baselines vs. Single-Pass Scalable TAGI (`45k / 5k / 10k` Leak-Free ResNet-18, 200 Epochs)
+
+All models share the identical `45k / 5k / 10k` split (`val_split_seed=42`) and raw unscaled test evaluation (`test_final`), archived in [`scalable_tagi/results/baselines/`](./results/baselines/) with training scripts in [`scalable_tagi/baselines_pytorch/`](./baselines_pytorch/).
+
+### CIFAR-10 (`45k/5k/10k`, 200 Epochs, `test_final`)
+
+| Method | Test Passes | Top-1 $\uparrow$ | Top-5 $\uparrow$ | NLL $\downarrow$ | ECE $\downarrow$ | MCE $\downarrow$ | Brier $\downarrow$ | Fail AUROC (MSP) | Near OOD Ent (C100 / TinyIN) | Far OOD Ent (SVHN / MNIST) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Scalable TAGI (analytical)** | 1 | 94.97% | 99.81% | 0.1715 | 0.0208 | 0.1620 | 0.0767 | 0.9412 | 0.8961 / 0.8884 | 0.9450 / 0.9457 |
+| PyTorch SGD (`s0`) | 1 | 95.16% | 99.88% | 0.1870 | 0.0267 | 0.4914 | 0.0786 | 0.9277 | 0.8828 / 0.8798 | 0.9491 / 0.9482 |
+| PyTorch SGD (5-seed mean) | 1 | 95.00% ± 0.18% | 99.86% | 0.1881 | 0.0273 | 0.3047 | 0.0800 | 0.9331 | 0.8825 / 0.8806 | 0.9417 / 0.9362 |
+| PyTorch IVON (`at_mean`) | 1 | 94.29% | 99.80% | 0.2962 | 0.0419 | 0.3689 | 0.0962 | 0.9288 | 0.8618 / 0.8547 | 0.9112 / 0.9336 |
+| PyTorch IVON (`32-MC`) | 32 | 94.19% | 99.84% | 0.1791 | 0.0098 | 0.0916 | 0.0857 | 0.9384 | 0.8960 / 0.8846 | 0.9408 / 0.9380 |
+| PyTorch MC-Dropout (`32-MC`) | 32 | 94.98% | 99.89% | 0.1672 | 0.0168 | 0.2853 | 0.0771 | 0.9375 | 0.8896 / 0.8854 | 0.9483 / 0.9588 |
+| PyTorch Deep Ensemble (`5x SGD`) | 5 | 95.84% | 99.93% | 0.1278 | 0.0093 | 0.3604 | 0.0615 | 0.9510 | 0.9118 / 0.9044 | 0.9673 / 0.9554 |
+
+### CIFAR-100 (`45k/5k/10k`, 200 Epochs, `test_final`)
+
+| Method | Test Passes | Top-1 $\uparrow$ | Top-5 $\uparrow$ | NLL $\downarrow$ | ECE $\downarrow$ | MCE $\downarrow$ | Brier $\downarrow$ | Fail AUROC (MSP) | Near OOD Ent (C10 / TinyIN) | Far OOD Ent (SVHN / MNIST) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Scalable TAGI (analytical)** | 1 | 76.65% | 94.44% | 0.8955 | 0.0757 | 0.1882 | 0.3371 | 0.8725 | 0.7885 / 0.7977 | 0.8629 / 0.7214 |
+| PyTorch SGD (`s0`) | 1 | 77.17% | 93.40% | 0.9399 | 0.0489 | 0.1235 | 0.3270 | 0.8688 | 0.7903 / 0.8089 | 0.8627 / 0.7265 |
+| PyTorch SGD (5-seed mean) | 1 | 77.38% ± 0.27% | 93.72% | 0.9215 | 0.0490 | 0.1377 | 0.3236 | 0.8705 | 0.7934 / 0.8103 | 0.8363 / 0.7521 |
+| PyTorch IVON (`at_mean`) | 1 | 75.09% | 92.70% | 1.1998 | 0.1377 | 0.3198 | 0.3822 | 0.8686 | 0.7704 / 0.7869 | 0.7672 / 0.7588 |
+| PyTorch IVON (`32-MC`) | 32 | 75.21% | 93.06% | 0.9184 | 0.0367 | 0.0949 | 0.3455 | 0.8675 | 0.7866 / 0.8018 | 0.7773 / 0.7854 |
+| PyTorch MC-Dropout (`32-MC`) | 32 | 76.70% | 93.73% | 0.8875 | 0.0370 | 0.1290 | 0.3297 | 0.8686 | 0.7881 / 0.8021 | 0.8422 / 0.7765 |
+| PyTorch Deep Ensemble (`5x SGD`) | 5 | 80.20% | 95.24% | 0.7766 | 0.0477 | 0.1658 | 0.2845 | 0.8784 | 0.8136 / 0.8331 | 0.8581 / 0.7626 |
